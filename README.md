@@ -2,7 +2,8 @@
 
 <p align="center">
   <b>Your vitest tests, as they are, in a fraction of the time.</b><br>
-  One 2 MB program, written in <a href="https://blood-lang.org">Blood</a>. No dev server inside.
+  One 2 MB program, written in <a href="https://blood-lang.org">Blood</a>. No dev server inside.<br>
+  <sub>An independent project, not affiliated with the Vitest team.</sub>
 </p>
 
 <p align="center">
