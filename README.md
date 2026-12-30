@@ -67,20 +67,20 @@ bloody-vitest run --pool=vmForks
 
 | | vitest | rstest | Bloody Vitest | Time saved over vitest | Time saved over rstest |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 300 files over 5,000 modules | 6.11 s | 3.55 s | 2.29 s | **63%** | **35%** |
-| 100 React files in jsdom | 6.65 s | 3.40 s | 2.14 s | **68%** | **37%** |
-| 60 React files in a browser | 2.80 s | – | 1.00 s | **64%** | – |
-| 20 files, each importing one of 2,000 re-exports | 2.98 s | 0.41 s | 0.19 s | **94%** | **54%** |
-| 200 small test files | 1.79 s | 1.34 s | 1.07 s | **40%** | **20%** |
+| 300 files over 5,000 modules | 6.11&nbsp;s | 3.55&nbsp;s | 2.29&nbsp;s | **63%** | **35%** |
+| 100 React files in jsdom | 6.65&nbsp;s | 3.40&nbsp;s | 2.14&nbsp;s | **68%** | **37%** |
+| 60 React files in a browser | 2.80&nbsp;s | – | 1.00&nbsp;s | **64%** | – |
+| 20 files, each importing one of 2,000 re-exports | 2.98&nbsp;s | 0.41&nbsp;s | 0.19&nbsp;s | **94%** | **54%** |
+| 200 small test files | 1.79&nbsp;s | 1.34&nbsp;s | 1.07&nbsp;s | **40%** | **20%** |
 
 With `--pool=vmForks` in all three:
 
 | | vitest | rstest | Bloody Vitest | Time saved over vitest | Time saved over rstest |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 300 files over 5,000 modules | 3.33 s | 1.72 s | 0.61 s | **82%** | **65%** |
-| 100 React files in jsdom | 1.85 s | 1.24 s | 0.72 s | **61%** | **42%** |
-| 20 files, each importing one of 2,000 re-exports | 2.96 s | 0.46 s | 0.23 s | **92%** | **50%** |
-| 200 small test files | 0.68 s | 0.45 s | 0.30 s | **56%** | **33%** |
+| 300 files over 5,000 modules | 3.33&nbsp;s | 1.72&nbsp;s | 0.61&nbsp;s | **82%** | **65%** |
+| 100 React files in jsdom | 1.85&nbsp;s | 1.24&nbsp;s | 0.72&nbsp;s | **61%** | **42%** |
+| 20 files, each importing one of 2,000 re-exports | 2.96&nbsp;s | 0.46&nbsp;s | 0.23&nbsp;s | **92%** | **50%** |
+| 200 small test files | 0.68&nbsp;s | 0.45&nbsp;s | 0.30&nbsp;s | **56%** | **33%** |
 
 <sub>vitest 5.1.2, rstest 1.0.1 and the whole command, start to finish. Median of five runs on an Apple M5 Pro, after one to fill the caches; a first run is slower. The suites are generated, so your project will differ. In a browser, vitest used headless Chromium and Bloody Vitest used Blood Browser. <a href="docs/BENCHMARKS.md">How to run them yourself</a>.</sub>
 

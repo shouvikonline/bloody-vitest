@@ -29,7 +29,7 @@ const SUITES = [
 const env = {...process.env, NO_COLOR: '1', VITE_CONFIG_NATIVE_IGNORE_WARNING: 'true'};
 for (const name of ['CI', 'AI_AGENT', 'CLAUDECODE', 'OPENCODE', 'AGENT']) delete env[name];
 const middle = (list) => list.toSorted((a, b) => a - b)[list.length >> 1];
-const seconds = (ms) => `${(ms / 1000).toFixed(2)} s`;
+const seconds = (ms) => `${(ms / 1000).toFixed(2)}&nbsp;s`; // Kept on one line in a narrow column.
 
 const root = writeSuites();
 const rows = [];
