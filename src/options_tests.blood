@@ -1,0 +1,41 @@
+namespace bvitest
+
+priv fn parsed(args: Vec<str>) -> Options { parse_options(args) ?? Options { changed: ConfigFile {} } }
+
+priv fn settled(args: Vec<str>, file: ConfigFile) -> Settings fails { BadGlob, BadUsage } {
+    settle(parse_options(args)?, file, "/work", "/work", 8, Host {})?
+}
+
+test "options take a value after a space or an equals sign, in either case style" {
+    let o = parsed(["run", "math", "--reporter=json", "--reporter", "dot", "--test-timeout", "50", "-t", "adds", "--outputFile.json=o.json"])
+    assert o.reporters == ["json", "dot"]
+    assert o.filters.len() == 1 && o.filters[0].text == "math"
+    assert o.changed.testNamePattern == .Some("adds")
+    assert o.outputs[0].key == "json" && o.outputs[0].value == "o.json"
+}
+
+test "a filter can name a line" {
+    let o = parsed(["a.test.js:12", "b:c"])
+    assert o.filters[0].text == "a.test.js" && o.filters[0].line == .Some(12)
+    assert o.filters[1].text == "b:c" && o.filters[1].line is .None
+}
+
+test "flags negate, and the command line beats the config file" {
+    let file = ConfigFile { globals: .Some(true), isolate: .Some(true), retry: .Some(2), maxWorkers: .Some("50%") }
+    let s = settled(["--no-isolate", "--retry=1"], file)?
+    assert !s.isolate && s.worker.globals && s.worker.retry == 1 && s.workers == 4
+    assert s.root == "/work" && s.worker.clearMocks
+}
+
+test "bad options are named" {
+    for arg in ["--nope", "--retry=x", "--shard=4/3", "--reporter=pretty"] {
+        let message = try {
+            let _ = settled([arg.clone()], ConfigFile {})?
+            ""
+        } catch {
+            BadUsage { message } => message
+            BadGlob { .. } => ""
+        }
+        assert !message.is_empty()
+    }
+}

@@ -1,0 +1,33 @@
+namespace bvitest
+
+priv fn specs(n: u64) -> Vec<Spec> {
+    let out: Vec<Spec> = []
+    for i in 0..n { out.push(Spec { path: "/r/t$i.test.js", lines: [] }) }
+    out
+}
+
+test "shards cover every file once" {
+    for count in 1..5 {
+        let seen: Set<str> = []
+        for index in 1..(count + 1) {
+            for spec in take_shard(specs(10), "/r", index, count) { assert seen.insert(spec.path.clone()) }
+        }
+        assert seen.len() == 10
+    }
+}
+
+test "failures go first, then unknown files, then the slowest" {
+    provide { std.sys.MemFs } {
+        let past: Vec<Past> = [Past { path: "/r/t0.test.js", ms: 5.0, failed: false }, Past { path: "/r/t1.test.js", ms: 9.0, failed: false }, Past { path: "/r/t2.test.js", ms: 1.0, failed: true }]
+        let order = schedule(specs(4), past)
+        let names: Vec<str> = [s.path[3..5].clone() for s in order]
+        assert std.text.join(names, " ") == "t2 t3 t1 t0"
+    }
+}
+
+test "the same seed gives the same order" {
+    let a: Vec<str> = [s.path.clone() for s in shuffle(specs(20), 7)]
+    let b: Vec<str> = [s.path.clone() for s in shuffle(specs(20), 7)]
+    let c: Vec<str> = [s.path.clone() for s in shuffle(specs(20), 8)]
+    assert a == b && a != c
+}

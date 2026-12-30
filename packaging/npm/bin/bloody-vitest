@@ -1,0 +1,20 @@
+#!/bin/sh
+':' //; at="${0%/*}/../bloody-vitest/bin"; test -d "$at" || { at=$(readlink -f "$0"); at=${at%/*}; }
+':' //; case ${OSTYPE:-} in darwin*) system=Darwin-${HOSTTYPE:-$(uname -m)} ;; *) system=$(uname -s)-$(uname -m) ;; esac
+':' //; test ! -x "$at/../programs/$system" || exec "$at/../programs/$system" "$@"
+':' //; echo "Bloody Vitest has no program for $system. There are ones for macOS and Linux, on Arm64 and x86-64." >&2; exit 1
+
+// Two languages in one file. The shell stops at the line above. It asks other programs only for what it
+// can't tell itself, since starting one takes time too. Yarn runs every command with Node, which takes
+// those lines for comments and goes on here.
+const {spawnSync} = require('node:child_process');
+const {machine, type} = require('node:os');
+const {join} = require('node:path');
+
+const {status, signal, error} = spawnSync(join(__dirname, '../programs', `${type()}-${machine()}`), process.argv.slice(2), {stdio: 'inherit'});
+if (error) {
+  console.error(error.code === 'ENOENT' ? `Bloody Vitest has no program for ${type()}-${machine()}. There are ones for macOS and Linux, on Arm64 and x86-64.` : error.message);
+  process.exit(1);
+}
+if (signal) process.kill(process.pid, signal);
+process.exitCode = status;

@@ -1,0 +1,9 @@
+/bloody-vitest
+.blood/
+node_modules/
+fixtures/**/__snapshots__/
+fixtures/**/results*.json
+fixtures/**/.vitest/
+bench/suites/
+/release/
+/programs/

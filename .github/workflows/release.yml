@@ -1,0 +1,96 @@
+name: Release
+# A tag such as v0.1.0 builds, tests and publishes that version. Run by hand, it does everything but publish.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  programs:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+          # AlmaLinux 8 has the oldest glibc that Node 24 runs with, so the programs run wherever Node does.
+          - runner: ubuntu-24.04
+            container: almalinux:8
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 45
+    steps:
+      - if: matrix.container
+        run: dnf install -y -q clang lld binutils tar xz gzip git python3 findutils
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
+          sh blood-install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: ./check.sh
+      - run: packaging/build.sh programs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs-${{ matrix.runner }}
+          path: programs/
+
+  release:
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: programs-*
+          merge-multiple: true
+          path: programs
+      - name: Pack and try both ways to install
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          node packaging/release.mjs programs release "$TAG"
+          packaging/test-install.sh release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release/
+      - name: Publish on GitHub
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Bloody Vitest ${GITHUB_REF_NAME#v}" --generate-notes release/*
+
+  # Signs in with npm's trusted publishing, which can only be set up once the package exists: docs/RELEASING.md.
+  npm:
+    needs: release
+    if: github.ref_type == 'tag' && vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - run: npm publish ./release/bloody-vitest-*.tgz

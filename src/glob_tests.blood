@@ -1,0 +1,50 @@
+namespace bvitest
+
+priv fn hit(pattern: str, path: str) -> bool {
+    let set = GlobSet.compile([pattern.clone()]) ?? GlobSet { patterns: [] }
+    set.matches(path)
+}
+
+test "the default include finds test and spec files of every script extension" {
+    let include = "**/*.{test,spec}.?(c|m)[jt]s?(x)"
+    for path in ["a.test.js", "src/deep/b.spec.ts", "c.test.mjs", "d.spec.cts", "e.test.tsx", "x/.hidden/f.test.jsx"] {
+        assert hit(include, path)
+    }
+    for path in ["a.js", "test.js", "a.test.json", "a.test.js.snap", "atest.js", "a.test.xjs"] {
+        assert !hit(include, path)
+    }
+}
+
+test "wildcards stop at a slash and globstars do not" {
+    assert hit("src/*.js", "src/a.js")
+    assert !hit("src/*.js", "src/b/a.js")
+    assert hit("src/**/a.js", "src/a.js")
+    assert hit("src/**/a.js", "src/b/c/a.js")
+    assert hit("**/node_modules/**", "x/node_modules/y/z.js")
+    assert !hit("**/node_modules/**", "x/node_modulesy/z.js")
+    assert hit("test/?.js", "test/a.js")
+    assert !hit("test/?.js", "test/ab.js")
+    assert hit("[a-c]x", "bx") && !hit("[!a-c]x", "bx")
+}
+
+test "nested alternatives expand" {
+    let set = GlobSet.compile(["{a,b/{c,d}}.@(js|ts)"])?
+    assert set.patterns.len() == 6
+    assert set.matches("b/d.ts") && !set.matches("b/a.ts")
+}
+
+test "a covered directory can be skipped whole" {
+    let set = GlobSet.compile(["**/node_modules/**", "dist/**", "*.skip.js"])?
+    assert set.covers("node_modules") && set.covers("a/node_modules") && set.covers("dist")
+    assert !set.covers("src")
+}
+
+test "unsupported syntax is refused by name" {
+    let why = try {
+        let _ = GlobSet.compile(["!(a).js"])?
+        ""
+    } catch {
+        BadGlob { why, .. } => why
+    }
+    assert why.contains("not supported")
+}

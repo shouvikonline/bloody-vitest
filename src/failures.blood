@@ -1,0 +1,76 @@
+/// Printing errors: message, difference, stack with the source around it, and causes.
+namespace bvitest
+
+/// Turns errors into text for one run.
+pub struct ErrorPrinter { sources: Sources, paint: Paint, width: u64 }
+
+/// The whole report of one error, ending in a newline.
+pub fn ErrorPrinter.render(w: ErrorPrinter, e: Failure) -> str needs { std.sys.Fs } { w.render_at(e, true) }
+
+/// The same without the source around the failing line.
+pub fn ErrorPrinter.render_brief(w: ErrorPrinter, e: Failure) -> str needs { std.sys.Fs } { w.render_at(e, false) }
+
+priv fn ErrorPrinter.render_at(w: ErrorPrinter, e: Failure, framed: bool) -> str needs { std.sys.Fs } {
+    let p = w.paint
+    let out = "${heading(e, p)}\n"
+    if e.diff is .Some(d) { out.push("\n${render_difference(d, p)}\n\n") }
+    let frames = w.sources.frames(e.stack)
+    let near = nearest(frames)
+    for i in 0..frames.len() {
+        let here = framed && near == .Some(i)
+        out.push("${frames[i].show(w.sources.root, p, here)}\n")
+        if here {
+            let source = w.sources.text(frames[i].file)
+            let picture = code_frame(source, frames[i].line, frames[i].col, w.width, p)
+            if !picture.is_empty() { out.push("$picture\n") }
+        }
+    }
+    if !frames.is_empty() { out.push("\n") }
+    for cause in e.cause {
+        let named = cause.clone()
+        named.name = "Caused by: ${cause.name}"
+        out.push(w.render_at(named, false))
+    }
+    out
+}
+
+/// The name and message. Calls listed in it are differences, so their lines are colored as such.
+priv fn heading(e: Failure, p: Paint) -> str {
+    let start = e.message.find("\n\nReceived:\n\n  1st ") ?? e.message.len()
+    let out = p.red("${p.bold(e.name)}: ${cut(e.message, 0, start)}")
+    let rest = cut(e.message, start, e.message.len())
+    if !p.on || rest.is_empty() { return "$out$rest" }
+    let lines: Vec<str> = []
+    for line in rest.split("\n") {
+        let color = if line.starts_with("- ") { p.green(line) } else if line.starts_with("+ ") { p.red(line) } else if line.ends_with(":") { p.bold(line) } else { p.dim(line) }
+        lines.push(if line.is_empty() { "" } else { color })
+    }
+    "$out${std.text.join(lines, "\n")}"
+}
+
+/// The first frame in the project's own code.
+pub fn nearest(frames: Vec<Frame>) -> Option<u64> {
+    for i in 0..frames.len() {
+        if !frames[i].file.contains("/node_modules/") { return .Some(i) }
+    }
+    .None
+}
+
+/// `Name: message` and the user's frames, without colors, for machine-readable reports.
+pub fn ErrorPrinter.stack_text(w: ErrorPrinter, e: Failure) -> str {
+    // The stack's own heading comes first; something thrown that is not an error has neither.
+    let end = e.stack.find("\n    at ") ?? 0
+    let heading = cut(e.stack, 0, end)
+    let out = if !heading.is_empty() && heading.ends_with(e.message) {
+        heading
+    } else if e.name == "Unknown Error" {
+        e.message.clone()
+    } else {
+        "${e.name}: ${e.message}"
+    }
+    for f in w.sources.frames(e.stack) {
+        let place = "${f.file}:${f.line}:${f.col}"
+        out.push(if f.method.is_empty() { "\n    at $place" } else { "\n    at ${f.method} ($place)" })
+    }
+    out
+}

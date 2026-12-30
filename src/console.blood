@@ -1,0 +1,375 @@
+/// The reporters people read: `default`, `minimal`, `verbose`, `tree` and `dot`.
+namespace bvitest
+
+/// How the console reporter behaves during a run.
+pub struct Console {
+    style: str
+    paint: Paint
+    tty: bool
+    columns: u64
+    slow_ms: f64
+    hide_skipped: bool
+    silent: str
+    printer: ErrorPrinter
+    show_passed: bool = false
+    dots: str = ""
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_or_broken_pipe(text) }
+pub fn warn(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(text) }
+
+pub fn Console.banner(c: Console, s: Settings, watching: bool) needs { std.sys.Stdio } {
+    let p = c.paint
+    let label = if watching { p.bold(p.black(p.on_blue(" DEV "))) } else { p.bold(p.black(p.on_cyan(" RUN "))) }
+    let version = if watching { p.blue("v$VERSION") } else { p.cyan("v$VERSION") }
+    let seed = if s.shuffle { "      ${p.gray("Running tests with seed \"${s.worker.seed}\"")}\n" } else { "" }
+    let place = if s.browser { "      ${p.gray("Tests run in a browser page")}\n" } else { "" }
+    say("\n$label $version ${p.gray(s.root)}\n$seed$place\n")
+}
+
+priv fn symbol(t: Task, p: Paint) -> str {
+    if t.mode == "todo" { return p.dim(p.gray("□")) }
+    if t.mode == "skip" { return p.dim(p.gray("↓")) }
+    match t.state {
+        "pass" => p.green("✓")
+        "fail" => p.red(if t.kind == "suite" { "❯" } else { "×" })
+        _ => p.gray("·")
+    }
+}
+
+priv fn Console.duration(c: Console, ms: Option<f64>) -> str {
+    let t = ms ?? return ""
+    let text = " ${round(t)}${c.paint.dim("ms")}"
+    if t > c.slow_ms { c.paint.yellow(text) } else { c.paint.green(text) }
+}
+
+priv fn Console.suffix(c: Console, t: Task) -> str {
+    let p = c.paint
+    let out = c.duration(t.duration)
+    if t.retry > 0 { out.push(p.yellow(" (retry x${t.retry})")) }
+    if t.repeat > 0 { out.push(p.yellow(" (repeat x${t.repeat})")) }
+    if t.mode == "skip" {
+        if t.note is .Some(note) { out.push(p.dim(p.gray(" [$note]"))) }
+    }
+    out
+}
+
+/// A finished file, in the default and tree styles.
+pub fn Console.file_done(mut c: Console, f: FileReport) needs { std.sys.Stdio } {
+    if c.style == "dot" && !c.tty { dots(f.root, c.paint, mut c.dots) }
+    if c.silent == "passed-only" && f.root.state == "fail" {
+        let broken: Vec<str> = [""]
+        failed_paths(f.root, "", mut broken)
+        for log in f.logs {
+            if broken.contains(log.task) { c.log_block(f.name, log) }
+        }
+    }
+    let quiet = c.style == "minimal" || c.style == "agent"
+    if c.style == "verbose" || c.style == "dot" || (quiet && f.root.state != "fail") { return }
+    let p = c.paint
+    let t = Tally {}
+    count_tests(f.root, mut t)
+    let counts = p.dim("${t.total} test${if t.total > 1 { "s" } else { "" }}")
+    if t.failed > 0 { counts.push("${p.dim(" | ")}${p.red("${t.failed} failed")}") }
+    if t.skipped > 0 { counts.push("${p.dim(" | ")}${p.yellow("${t.skipped} skipped")}") }
+    if t.todo > 0 { counts.push("${p.dim(" | ")}${p.gray("${t.todo} todo")}") }
+    let out = " ${symbol(f.root, p)} ${f.name} ${p.dim("(")}$counts${p.dim(")")}${c.duration(f.root.duration)}\n"
+    let all = c.show_passed || c.style == "tree"
+    c.tasks(f.root, 1, !quiet && (all || f.root.state == "fail"), quiet, mut out)
+    say(out)
+}
+
+priv fn failed_paths(suite: Task, path: str, mut out: Vec<str>) {
+    for t in suite.tasks {
+        let name = if path.is_empty() { t.name.clone() } else { "$path > ${t.name}" }
+        if t.kind == "suite" { failed_paths(t, name, mut out) } else if t.state == "fail" { out.push(name) }
+    }
+}
+
+/// `every` prints all tests; otherwise only slow ones, or with `failed` only the broken.
+priv fn Console.tasks(c: Console, suite: Task, depth: u64, every: bool, failed: bool, mut out: str) {
+    for t in suite.tasks {
+        if c.hide_skipped && t.mode == "skip" { continue }
+        let pad = std.text.repeat("  ", depth)
+        if t.kind == "suite" {
+            if t.tasks.is_empty() { continue }
+            if every || (if failed { failing(t, "test") > 0 } else { has_slow(t, c.slow_ms) }) {
+                let n = Tally {}
+                count_tests(t, mut n)
+                out.push(" $pad${symbol(t, c.paint)} ${t.name} ${c.paint.dim("(${n.total})")}\n")
+            }
+            c.tasks(t, depth + 1, every, failed, mut out)
+        } else if t.state == "fail" {
+            out.push(" $pad${c.paint.red("× ${t.name}")}${c.suffix(t)}\n")
+        } else if every || (!failed && (t.duration ?? 0.0) > c.slow_ms) {
+            out.push(" $pad${symbol(t, c.paint)} ${t.name}${c.suffix(t)}\n")
+        }
+    }
+}
+
+priv fn has_slow(suite: Task, slow_ms: f64) -> bool {
+    for t in suite.tasks {
+        if (t.kind == "test" && (t.duration ?? 0.0) > slow_ms) || has_slow(t, slow_ms) { return true }
+    }
+    false
+}
+
+priv fn dot(mode: str, state: str, p: Paint) -> str {
+    if mode == "skip" || mode == "todo" { p.dim(p.gray("-")) } else if state == "pass" { p.green("·") } else { p.red("x") }
+}
+
+priv fn dots(suite: Task, p: Paint, mut out: str) {
+    for t in suite.tasks {
+        if t.kind == "suite" { dots(t, p, mut out) } else { out.push(dot(t.mode, t.state, p)) }
+    }
+}
+
+/// A finished test, in the styles that print one at a time.
+pub fn Console.test_done(c: Console, file: str, t: TestDone) needs { std.sys.Stdio } {
+    if c.hide_skipped && t.mode == "skip" { return }
+    let p = c.paint
+    let as_task = Task { kind: "test", name: t.name.clone(), mode: t.mode.clone(), state: t.state.clone(), duration: t.duration, retry: t.retry, repeat: t.repeat, note: t.note.clone() }
+    if c.style == "dot" {
+        // Without a terminal the dots wait for the end, so output from tests cannot split them.
+        if c.tty { say(dot(t.mode, t.state, p)) }
+        return
+    }
+    if c.style != "verbose" { return }
+    let sep = p.dim(" > ")
+    let line = if c.printer.sources.frames(t.frame).get_view(0) is .Some(f) { p.dim(":${f.line}") } else { "" }
+    let out = " ${symbol(as_task, p)} $file$line$sep${t.path.replace(" > ", sep)}${c.suffix(as_task)}\n"
+    for e in t.errors { out.push("${p.red("   → ${e.message}")}\n") }
+    say(out)
+}
+
+/// Output a test wrote to the console.
+pub fn Console.log(c: Console, file: str, log: LogLine) needs { std.sys.Stdio } {
+    if c.silent == "true" || c.silent == "passed-only" { return }
+    c.log_block(file, log)
+}
+
+priv fn Console.log_block(c: Console, file: str, log: LogLine) needs { std.sys.Stdio } {
+    let p = c.paint
+    let place = if log.task.is_empty() { file.clone() } else { "$file${p.dim(" > ")}${log.task.replace(" > ", p.dim(" > "))}" }
+    let text = "${p.gray("${log.stream}${p.dim(" | $place")}")}\n${log.text}\n"
+    if log.stream == "stderr" { warn(text) } else { say(text) }
+}
+
+// ---- the end of a run ----
+
+/// An error and the tests it broke, each with the attempts it broke.
+struct Cause { error: Failure, sources: Vec<Source> }
+struct Source { name: str, attempts: Vec<str>, notes: Vec<Note> }
+
+fn Cause.add(mut c: Cause, name: str, attempt: str, notes: Vec<Note>) {
+    for s in mut c.sources {
+        if s.name == name {
+            s.attempts.push(attempt.clone())
+            return
+        }
+    }
+    c.sources.push(Source { name: name.clone(), attempts: [attempt.clone()], notes: notes.clone() })
+}
+
+/// `initial run, 2 times in 1st retry`: how often one test hit the error, and when.
+fn Source.label(s: Source) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.attempts.len() {
+        let n: u64 = 1
+        while i + n < s.attempts.len() && s.attempts[i + n] == s.attempts[i] { n += 1 }
+        let when = s.attempts[i].clone()
+        let count = if n > 1 { "$n times" } else { "" }
+        let text = if !count.is_empty() && !when.is_empty() { "$count in $when" } else { "$count$when" }
+        if !text.is_empty() { out.push(text) }
+        i += n
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn Console.rule(c: Console, text: str, label: str) -> str {
+    let p = c.paint
+    let width = label.char_count()
+    let left = if c.columns > width { (c.columns - width) / 2 } else { 0 }
+    let right = if c.columns > width + left { c.columns - width - left } else { 0 }
+    "${p.red(std.text.repeat("⎯", left))}$text${p.red(std.text.repeat("⎯", right))}"
+}
+
+priv fn Console.heading(c: Console, title: str) -> str { c.rule(c.paint.bold(c.paint.on_red(" $title ")), " $title ") }
+
+priv fn same_diff(a: Option<Difference>, b: Option<Difference>) -> bool {
+    if a is .Some(x) { if b is .Some(y) { return x.expected == y.expected && x.actual == y.actual } }
+    a is .None && b is .None
+}
+
+/// Groups identical errors, so one broken helper is explained once.
+priv fn gather(suite: Task, file: str, path: str, want: str, sources: Sources, mut out: Vec<Cause>) {
+    let line = if sources.frames(suite.frame).get_view(0) is .Some(f) { ":${f.line}" } else { "" }
+    let here = if path.is_empty() { "$file [ $file ]" } else { "$file$line > $path" }
+    if suite.kind == want && suite.state == "fail" {
+        for e in suite.errors {
+            let known = false
+            for c in mut out {
+                if !e.stack.is_empty() && c.error.stack == e.stack && c.error.message == e.message && same_diff(c.error.diff, e.diff) {
+                    c.add(here, e.attempt, suite.annotations)
+                    known = true
+                }
+            }
+            if !known {
+                let cause = Cause { error: e.clone(), sources: [] }
+                cause.add(here, e.attempt, suite.annotations)
+                out.push(cause)
+            }
+        }
+    }
+    for t in suite.tasks { gather(t, file, if path.is_empty() { t.name.clone() } else { "$path > ${t.name}" }, want, sources, mut out) }
+}
+
+priv fn failing(suite: Task, want: str) -> u64 {
+    let n: u64 = if suite.kind == want && !suite.errors.is_empty() && suite.state == "fail" { 1 } else { 0 }
+    for t in suite.tasks { n += failing(t, want) }
+    n
+}
+
+pub fn Console.finish(c: Console, o: Outcome, clock: str) needs { std.sys.Stdio, std.sys.Fs } {
+    if c.style == "dot" {
+        say("${c.dots}\n")
+    }
+    let suites: Vec<Cause> = []
+    let tests: Vec<Cause> = []
+    let bad_suites: u64 = 0
+    let bad_tests: u64 = 0
+    for f in o.files {
+        gather(f.root, f.name, "", "suite", c.printer.sources, mut suites)
+        gather(f.root, f.name, "", "test", c.printer.sources, mut tests)
+        bad_suites += failing(f.root, "suite")
+        bad_tests += failing(f.root, "test")
+    }
+    let total = suites.len() + tests.len()
+    let n: u64 = 0
+    if bad_suites > 0 { warn("\n${c.heading("Failed Suites $bad_suites")}\n\n") }
+    for cause in suites {
+        n += 1
+        c.explain(cause, "[$n/$total]")
+    }
+    if bad_tests > 0 { warn("\n${c.heading("Failed Tests $bad_tests")}\n\n") }
+    for cause in tests {
+        n += 1
+        c.explain(cause, "[$n/$total]")
+    }
+    if !o.strays.is_empty() { c.unhandled(o.strays) }
+    c.summary(o, clock)
+}
+
+priv fn Console.explain(c: Console, cause: Cause, label: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let p = c.paint
+    let out: str = ""
+    for s in cause.sources {
+        let when = s.label()
+        out.push("${p.on_red(p.bold(" FAIL "))} ${s.name.replace(" > ", p.dim(" > "))}${if when.is_empty() { "" } else { p.dim(" ($when)") }}\n")
+    }
+    out.push(c.printer.render(cause.error))
+    if cause.sources.get_view(0) is .Some(s) {
+        // Messages from the same place, such as each retry's, share a heading.
+        let shown: Map<str, str> = []
+        for note in s.notes {
+            let place = if c.printer.sources.frames(note.frame).get_view(0) is .Some(f) { "${p.gray("${relative_to(c.printer.sources.root, f.file)}:${f.line}:${f.col}")} " } else { "" }
+            let heading = " ${p.blue("❯")} $place${p.bold(note.kind)}\n"
+            let before = shown.get(heading) ?? ""
+            shown.insert(heading, "$before   ${p.blue("↳")} ${note.message}\n")
+        }
+        for heading in shown.keys() { out.push("$heading${shown.get(heading) ?? ""}") }
+        if !s.notes.is_empty() { out.push("\n") }
+    }
+    let width = label.char_count()
+    let left = if c.columns > width + 1 { c.columns - width - 1 } else { 0 }
+    out.push("${p.red(p.dim("${std.text.repeat("⎯", left)}$label⎯"))}\n\n")
+    warn(out)
+}
+
+priv fn Console.unhandled(c: Console, strays: Vec<Stray>) needs { std.sys.Stdio, std.sys.Fs } {
+    let p = c.paint
+    let s = if strays.len() > 1 { "s" } else { "" }
+    let out = "${c.heading("Unhandled Errors")}\n${p.red(p.bold("\nVitest caught ${strays.len()} unhandled error$s during the test run.\nThis might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected."))}\n"
+    for stray in strays {
+        out.push("\n${c.heading(stray.kind)}\n${c.printer.render(stray.error)}")
+        if !stray.file.is_empty() {
+            let file = relative_to(c.printer.sources.root, stray.file)
+            out.push("${p.red("This error originated in \"${p.bold(file)}\" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.")}\n")
+        }
+        if !stray.test_name.is_empty() {
+            out.push("${p.red("The last test to run before this error was \"${p.bold(stray.test_name)}\". This means either:\n- the error was thrown while Vitest was running this test, or\n- the error was thrown after the test completed, and this was the most recent test at that point.")}\n")
+        }
+    }
+    out.push("${p.red(std.text.repeat("⎯", c.columns))}\n\n")
+    warn(out)
+}
+
+priv fn Console.row(c: Console, title: str, text: str) -> str { "${c.paint.dim("${pad_left(title, 11)} ")} $text\n" }
+
+priv fn Console.summary(c: Console, o: Outcome, clock: str) needs { std.sys.Stdio } {
+    let p = c.paint
+    let out: str = "\n"
+    let notes = snapshot_notes(o.snapshots, c.printer.sources.root, p)
+    for i in 0..notes.len() { out.push(c.row(if i == 0 { "Snapshots" } else { "" }, notes[i])) }
+    if notes.len() > 1 { out.push("\n") }
+    let files = Tally {}
+    let tests = Tally {}
+    let phases: Vec<(str, f64)> = [("import", 0.0), ("tests", 0.0), ("setup", 0.0), ("environment", 0.0), ("worker", 0.0)]
+    for f in o.files {
+        files.count(f.root)
+        count_tests(f.root, mut tests)
+        phases[0].1 += f.timing.collect
+        phases[1].1 += f.root.duration ?? 0.0
+        phases[2].1 += f.timing.setup
+        phases[3].1 += f.timing.environment
+        phases[4].1 += f.timing.prepare
+    }
+    files.total = std.num.max(files.total, o.planned)
+    out.push(c.row("Test Files", files.show(p)))
+    out.push(c.row("Tests", tests.show(p)))
+    if !o.strays.is_empty() { out.push(c.row("Errors", p.bold(p.red("${o.strays.len()} error${if o.strays.len() > 1 { "s" } else { "" }}")))) }
+    out.push(c.row("Start at", clock))
+    let sum = 0.0
+    for phase in phases { sum += phase.1 }
+    let parts: Vec<str> = []
+    phases.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    for phase in phases {
+        let share = if sum > 0.0 { phase.1 / sum * 100.0 } else { 0.0 }
+        if share >= 0.5 { parts.push("${phase.0} ${std.num.max(round(share), 1)}%") }
+    }
+    let detail = if parts.is_empty() { "" } else { p.dim(" (${std.text.join(parts, ", ")})") }
+    out.push(c.row("Duration", "${show_ms(o.elapsed_ms)}$detail"))
+    say("$out\n")
+}
+
+priv fn snapshot_notes(s: SnapTotals, root: str, p: Paint) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.added > 0 { out.push(p.bold(p.green("${s.added} written"))) }
+    if s.unmatched > 0 { out.push(p.bold(p.red("${s.unmatched} failed"))) }
+    if s.updated > 0 { out.push(p.bold(p.green("${s.updated} updated "))) }
+    if s.removed_files > 0 { out.push(p.bold(p.green("${s.removed_files} files removed "))) }
+    if s.unchecked > 0 {
+        out.push(if s.removed { p.bold(p.green("${s.unchecked} removed")) } else { p.bold(p.yellow("${s.unchecked} obsolete")) })
+        for (path, keys) in s.stale {
+            out.push("${p.gray("↳")} ${relative_to(root, path)}")
+            for key in keys { out.push("  ${p.gray("·")} $key") }
+        }
+    }
+    out
+}
+
+/// What to say when no file matched.
+pub fn Console.nothing_found(c: Console, s: Settings) needs { std.sys.Stdio } {
+    let p = c.paint
+    if s.worker.passWithNoTests {
+        say("No test files found, exiting with code 0\n\n")
+    } else {
+        warn("${p.red("No test files found, exiting with code 1\n")}\n")
+    }
+    let out: str = ""
+    let names: Vec<str> = [f.text.clone() for f in s.filters]
+    if !names.is_empty() { out.push("${p.dim("filter: ")}${p.yellow(std.text.join(names, ", "))}\n") }
+    out.push("${p.dim("include: ")}${p.yellow(s.include_text)}\n${p.dim("exclude:  ")}${p.yellow(s.exclude_text)}\n\n")
+    warn(out)
+}

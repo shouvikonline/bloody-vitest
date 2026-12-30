@@ -1,0 +1,227 @@
+/// Watch mode: run, wait for a file the tests loaded to change, and run what it affects.
+namespace bvitest
+
+const POLL_NS: u64 = 150_000_000
+
+/// Modification times of the files under watch.
+struct Clock { times: Map<str, i64> }
+
+priv fn changed_at(path: str) -> i64 needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if info is .Some(st) { st.modified.ns } else { 0 }
+}
+
+/// Files whose time moved since the last look, noting the new times.
+priv fn Clock.moved(mut c: Clock) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let paths = c.times.keys()
+    for path in paths {
+        let now = changed_at(path)
+        if c.times.get_view(path) != .Some(now) {
+            out.push(path.clone())
+            c.times.insert(path.clone(), now)
+        }
+    }
+    out
+}
+
+/// Why the wait ended.
+enum Next {
+    Quit
+    Run { files: Vec<Spec>, update: bool, why: str }
+}
+
+const KEYS: str = r"
+  Watch Usage
+  press a, return to rerun all tests
+  press f to rerun only failed tests
+  press u to update snapshots of failed tests
+  press p to filter by a filename
+  press t to filter by a test name regex pattern
+  press q to quit
+"
+
+/// Makes the terminal hand over each key at once and unseen, and returns how it was. Raw mode would
+/// also stop control-C and break the output's lines, so only those two habits are turned off.
+priv fn single_keys() -> Option<std.sys.TtyMode> needs { std.sys.Fs, std.sys.Tty } {
+    let fd = std.sys.Fs.open("/dev/tty", .Read) ?? return .None
+    let before: Option<std.sys.TtyMode> = try std.sys.Tty.raw_mode(fd)
+    if before is .Some(saved) {
+        let mode = saved
+        let echo: u64 = 0x8
+        if std.os.linux() { mode.words[1] &= ~((0x2 | echo) << 32) } else { mode.words[3] &= ~(0x100 | echo) }
+        let _ = try std.sys.Tty.restore(fd, mode)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    before
+}
+
+priv fn set_terminal(mode: std.sys.TtyMode) needs { std.sys.Fs, std.sys.Tty } {
+    let fd = std.sys.Fs.open("/dev/tty", .Read) ?? return
+    let _ = try std.sys.Tty.restore(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// A watch in progress. Its session changes when a filter does.
+struct Watch { session: Session, known: Map<str, FileReport>, clock: Clock, config: Option<str> }
+
+pub fn Session.watch(s: Session, style: str, tty: bool, config: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.tasks.Tasks } {
+    let p = s.paint
+    let console = Console { style: style.clone(), paint: p, tty, columns: s.columns, slow_ms: s.settings.slow_ms, hide_skipped: false, silent: "", printer: s.printer([]) }
+    console.banner(s.settings, true)
+    let before = single_keys()
+    let w = Watch { session: s.clone(), known: [], clock: Clock { times: [] }, config: config.clone() }
+    let keys: std.sync.Channel<str> = std.sync.Channel.new(0)
+    if config is .Some(path) { w.clock.times.insert(path.clone(), changed_at(path)) }
+    for path in s.settings.setup { w.clock.times.insert(path.clone(), changed_at(path)) }
+    scope {
+        let reader = fork { read_keys(keys) }
+        let next = Next.Run { files: s.plan(), update: false, why: "" }
+        while next is .Run { files, update, why } {
+            if !why.is_empty() { say("\n${p.bold(p.black(p.on_blue(" RERUN ")))} ${p.blue(why)}\n\n") }
+            if files.is_empty() { console.nothing_found(w.session.settings) } else if w.run(files, update, style, tty) is .Some(why) {
+                std.sys.Stdio.eprintln("Bloody Vitest: $why")
+                if before is .Some(mode) { set_terminal(mode) }
+                std.sys.Process.exit(1)
+            }
+            next = w.wait(keys)
+        }
+        if before is .Some(mode) { set_terminal(mode) }
+        // The reader is blocked on the terminal, so it ends with the process.
+        std.sys.Process.exit(0)
+        let _ = std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move keys)
+}
+
+/// Runs files and notes what each one loaded. Says why when nothing can run.
+fn Watch.run(mut w: Watch, files: Vec<Spec>, update: bool, style: str, tty: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let s = w.session.clone()
+    if update { s.settings.worker.update = "all" }
+    let outcome = s.run(files, style, tty)
+    if outcome.unusable is .Some(why) { return .Some(why.clone()) }
+    for f in outcome.files {
+        w.known.insert(f.path.clone(), f.clone())
+        w.clock.times.insert(f.path.clone(), changed_at(f.path))
+        for path in f.files { w.clock.times.insert(path.clone(), changed_at(path)) }
+    }
+    let p = s.paint
+    let state = if outcome.failed() { "${p.bold(p.on_red(" FAIL "))} ${p.red("Tests failed. Watching for file changes...")}" } else { "${p.bold(p.on_green(" PASS "))} ${p.green("Waiting for file changes...")}" }
+    say("$state\n       ${p.dim("press")} ${p.bold("h")} ${p.dim("to show help,")} ${p.dim("press")} ${p.bold("q")} ${p.dim("to quit")}\n")
+    .None
+}
+
+/// Waits for a key or a change on disk.
+fn Watch.wait(mut w: Watch, keys: std.sync.Channel<str>) -> Next needs { std.sys.Fs, std.sys.Stdio } {
+    let looks: u64 = 0
+    loop {
+        if keys.recv_timeout(POLL_NS) is .Ok(key) {
+            if w.press(key, keys) is .Some(next) { return next }
+        }
+        looks += 1
+        let moved = w.clock.moved()
+        let names = std.text.join([relative_to(w.session.settings.root, path) for path in moved], ", ")
+        for path in moved {
+            if w.config == .Some(path.clone()) {
+                say("${w.session.paint.yellow("The config file changed. Restart Bloody Vitest to use it.")}\n")
+                continue
+            }
+            if w.session.settings.setup.contains(path) { return .Run { files: w.session.plan(), update: false, why: names } }
+        }
+        let batch: Vec<Spec> = []
+        for spec in w.selected() {
+            let touched = false
+            if w.known.get_view(spec.path) is .Some(f) {
+                for m in moved { if m == f.path || f.files.contains(m) { touched = true } }
+            }
+            if touched { batch.push(spec.clone()) }
+        }
+        // New test files are looked for less often, since that walks the tree.
+        if looks % 8 == 0 {
+            for spec in w.session.plan() {
+                if !w.known.contains(spec.path) {
+                    batch.push(spec.clone())
+                    names = relative_to(w.session.settings.root, spec.path)
+                }
+            }
+        }
+        if !batch.is_empty() { return .Run { files: batch, update: false, why: names } }
+    }
+}
+
+/// The files run so far that still exist and pass the filter.
+fn Watch.selected(w: Watch) -> Vec<Spec> needs { std.sys.Fs } {
+    choose([path.clone() for path in w.known.keys() if std.sys.Fs.exists(path) ?? false], w.session.settings)
+}
+
+fn Watch.press(mut w: Watch, key: str, keys: std.sync.Channel<str>) -> Option<Next> needs { std.sys.Fs, std.sys.Stdio } {
+    match key {
+        "q" | "\u{4}" => .Some(.Quit)
+        "a" | "\r" | "\n" => .Some(.Run { files: w.session.plan(), update: false, why: "rerun all tests" })
+        "f" | "u" => {
+            let failed: Vec<Spec> = []
+            for spec in w.selected() {
+                if w.known.get_view(spec.path) is .Some(f) { if f.root.state == "fail" { failed.push(spec.clone()) } }
+            }
+            if failed.is_empty() {
+                say("No failed tests to run.\n")
+                return .None
+            }
+            .Some(.Run { files: failed, update: key == "u", why: if key == "u" { "update snapshots" } else { "rerun failed tests" } })
+        }
+        "p" => {
+            let text = w.ask("Input filename pattern", keys)
+            w.session.settings.filters = if text.is_empty() { [] } else { [Filter { text: text.clone(), line: .None }] }
+            .Some(.Run { files: w.session.plan(), update: false, why: "filename pattern: ${if text.is_empty() { "all" } else { text }}" })
+        }
+        "t" => {
+            let text = w.ask("Input test name pattern (RegExp)", keys)
+            w.session.settings.worker.testNamePattern = text.clone()
+            .Some(.Run { files: w.session.plan(), update: false, why: "test name pattern: ${if text.is_empty() { "all" } else { text }}" })
+        }
+        "h" => {
+            say(KEYS)
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Reads one line, key by key.
+fn Watch.ask(w: Watch, question: str, keys: std.sync.Channel<str>) -> str needs { std.sys.Stdio } {
+    let text: str = ""
+    loop {
+        say("\r\u{1b}[2K${w.session.paint.cyan("?")} $question › $text")
+        let key = keys.recv() ?? "\r"
+        match key {
+            "\r" | "\n" => break
+            "\u{7f}" | "\u{8}" => {
+                let kept: str = ""
+                let last = text.char_count()
+                let n: u64 = 0
+                for c in text.chars() {
+                    n += 1
+                    if n < last { kept.push_scalar(c) }
+                }
+                text = kept
+            }
+            _ => if key.byte(0) >= ' ' { text.push(key) }
+        }
+    }
+    say("\n")
+    text
+}
+
+/// Sends each key as it is pressed, until input ends.
+priv fn read_keys(keys: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
+        let text = std.text.from_utf8_lossy(input.view_of())
+        input.clear()
+        for c in text.chars() {
+            let key: str = ""
+            key.push_scalar(c)
+            let _ = keys.send(key)
+        }
+    }
+}

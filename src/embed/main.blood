@@ -1,0 +1,33 @@
+/// Copies `runtime/*.mjs` into `src/runtime_js.blood`, so the built program carries its own worker.
+/// Run `blood run bvitest.embed.main` from the repository root after changing the runtime.
+namespace bvitest.embed
+
+const FENCE: str = "######"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list("runtime")? {
+            if entry.name.ends_with(".mjs") { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        let out: str = "/// The Node side of the runner, generated from `runtime/` by `bvitest.embed.main`. Do not edit.\nnamespace bvitest\n\n/// Every runtime module, by file name.\npub fn runtime_files() -> Vec<(str, str)> {\n    ["
+        for name in names {
+            let text = std.sys.Fs.read_text("runtime/$name")?
+            if text.contains("\"$FENCE") { fail std.Malformed { at: 0 } }
+            out.push("\n        (\"$name\", r$FENCE\"$text\"$FENCE),")
+        }
+        out.push("\n    ]\n}\n")
+        std.sys.write_text("src/runtime_js.blood", out)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("embed: $path: $kind")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("embed: a runtime file cannot be stored as a raw string")
+            1
+        }
+    }
+}

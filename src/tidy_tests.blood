@@ -1,0 +1,14 @@
+namespace bvitest
+
+test "tidying removes other runtimes and keeps the one in use" {
+    provide { std.sys.Host } {
+        let cache = "/tmp/bvitest-tidy-${std.sys.Process.pid()}/"
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.time.wall_ns() - 40 * 86_400_000_000_000 } }
+        for name in ["runtime-a", "runtime-b", "archives/used", "archives/unused"] { std.sys.Fs.make_dir_all("$cache$name")? }
+        for name in ["runtime-a", "runtime-b", "archives/unused"] { std.sys.Fs.set_times("$cache$name", old, old)? }
+        tidy(cache, "${cache}runtime-a/")
+        for name in ["runtime-a", "archives/used"] { assert std.sys.Fs.exists("$cache$name")? }
+        for name in ["runtime-b", "archives/unused"] { assert !std.sys.Fs.exists("$cache$name")? }
+        std.sys.Fs.remove_tree(cache)?
+    }
+}

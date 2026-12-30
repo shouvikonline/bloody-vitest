@@ -1,0 +1,205 @@
+/// Bloody Vitest, which the code calls `bvitest` for short: finds the project's config, then runs the
+/// suite once or keeps watching it.
+namespace bvitest
+
+const CONFIG_NAMES: [str; 2] = ["vitest.config", "vite.config"]
+const CONFIG_ENDS: [str; 6] = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]
+
+/// The run cannot start.
+struct Stop { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { start()? } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("Bloody Vitest: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn is_set(name: str) -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    !value.is_empty() && value != "0" && value != "false"
+}
+
+const AGENT_VARS: [str; 14] = [
+    "AI_AGENT", "CLAUDECODE", "CLAUDE_CODE", "REPL_ID", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "AUGMENT_AGENT",
+    "GOOSE_PROVIDER", "JUNIE_DATA", "COPILOT_AGENT", "COPILOT_CLI", "CURSOR_AGENT",
+]
+
+/// Whether a coding agent is reading the output, which then leaves out what passed.
+priv fn is_agent() -> bool needs { std.sys.Env } {
+    for name in AGENT_VARS {
+        if !(std.sys.Env.var(name) ?? "").is_empty() { return true }
+    }
+    false
+}
+
+priv fn surroundings() -> Host needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    Host { ci: is_set("CI"), agent: is_agent(), github: std.sys.Env.var("GITHUB_ACTIONS") == .Some("true"), terminal: std.sys.Stdio.is_tty(0), now_ms: (std.time.wall_ns() / 1_000_000).to_u64() }
+}
+
+priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.tasks.Tasks } fails { Stop } {
+    let args = std.os.args()
+    let o = try { parse_options(args)? } catch { BadUsage { message } => fail Stop { message: "$message (see bloody-vitest --help)" } }
+    if o.help {
+        say(HELP)
+        return 0
+    }
+    if o.version {
+        say("bloody-vitest/$VERSION\n")
+        return 0
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? fail Stop { message: "the current directory is gone" }
+    let node = std.sys.Env.var("BLOODY_VITEST_NODE") ?? "node"
+    let home = std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/tmp"}/.cache"
+    let _ = try std.sys.Fs.make_dir_all("$home/bloody-vitest")
+    let cache = "${std.sys.Fs.resolve("$home/bloody-vitest") ?? "$home/bloody-vitest"}/"
+    let runtime = install_runtime(cache)?
+
+    let base = if o.changed.root is .Some(r) { absolute(cwd, r) } else { cwd.clone() }
+    let config_path: Option<str> = if o.config_path is .Some(given) { .Some(absolute(cwd, given)) } else { find_config(base) }
+    let file = if config_path is .Some(path) { load_config(node, runtime, cache, path, base)? } else { ConfigFile {} }
+    let tty = std.sys.Stdio.is_tty(1)
+    let settings = try { settle(o, file, cwd, base, std.tasks.Tasks.width(), surroundings())? } catch {
+        BadUsage { message } => fail Stop { message }
+        BadGlob { pattern, why } => fail Stop { message: "bad glob \"$pattern\": $why" }
+    }
+    let color = if o.color is .Some(on) { on } else { !is_set("NO_COLOR") && (is_set("FORCE_COLOR") || (tty && !is_agent())) }
+    let session = Session { node, runtime, cache, settings, paint: Paint { on: color }, columns: if tty { terminal_width() } else { 30 } }
+    let ignored = o.changed.ignored.clone()
+    for name in file.ignored { ignored.push(name.clone()) }
+    if !ignored.is_empty() { warn("Bloody Vitest: not supported, so ignored: ${std.text.join(ignored, ", ")}\n") }
+
+    let style: str = ""
+    for name in session.settings.reporters {
+        if is_console(name) { style = name.clone() }
+    }
+    if session.settings.verb == .Watch {
+        session.watch(style, tty, config_path)
+        return 0
+    }
+    session.once(style, tty)?
+}
+
+/// Picks the files to run, in order.
+pub fn Session.plan(s: Session) -> Vec<Spec> needs { std.sys.Fs } {
+    let set = s.settings
+    let files = choose(find_files(set), set)
+    if set.shard is .Some(part) { files = take_shard(files, set.root, part.0, part.1) }
+    let ordered = if set.shuffle { shuffle(files, set.worker.seed) } else { schedule(files, s.recall()) }
+    if set.isolate || set.contexts { ordered } else { by_world(ordered, set.worker.environment) }
+}
+
+/// Puts files for the same environment together, as named in their first comment.
+priv fn by_world(files: Vec<Spec>, usual: str) -> Vec<Spec> needs { std.sys.Fs } {
+    let named_files: Vec<Spec> = []
+    let worlds: Vec<str> = []
+    for spec in files {
+        let text = std.sys.Fs.read_text(spec.path) ?? ""
+        let named = spec.clone()
+        named.world = usual.clone()
+        for mark in ["@vitest-environment ", "@jest-environment "] {
+            if (try text.find(mark)) is .Ok(at) {
+                let rest = cut(text, at + mark.len(), std.num.min(at + mark.len() + 80, text.len()))
+                named.world = rest.trim_start().split("\n")[0].split(" ")[0].trim()
+            }
+        }
+        if !worlds.contains(named.world) { worlds.push(named.world.clone()) }
+        named_files.push(named)
+    }
+    let out: Vec<Spec> = []
+    for world in worlds {
+        for spec in named_files { if spec.world == world { out.push(spec.clone()) } }
+    }
+    out
+}
+
+priv fn Session.once(s: Session, style: str, tty: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let files = s.plan()
+    let set = s.settings
+    let console = Console { style: style.clone(), paint: s.paint, tty, columns: s.columns, slow_ms: set.slow_ms, hide_skipped: false, silent: "", printer: s.printer([]) }
+    if !style.is_empty() && set.verb != .List { console.banner(set, false) }
+    if files.is_empty() {
+        console.nothing_found(set)
+        return if set.worker.passWithNoTests { 0 } else { 1 }
+    }
+    let outcome = s.run(files, style, tty)
+    if outcome.unusable is .Some(why) { fail Stop { message: why.clone() } }
+    tidy(s.cache, s.runtime)
+    if outcome.failed() { 1 } else { 0 }
+}
+
+// ---- set-up ----
+
+/// Writes the worker's modules to the cache, under a name that changes when they do.
+priv fn install_runtime(cache: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let h = std.crypto.Sha1.new()
+    for (name, text) in runtime_files() {
+        h.update(name)
+        h.update(text)
+    }
+    let digest = std.text.to_hex(h.finish().to_vec())
+    let dir = "${cache}runtime-${digest[0..12]}/"
+    let done = "${dir}ready"
+    if std.sys.Fs.exists(done) ?? false { return dir }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for (name, text) in runtime_files() { std.sys.Fs.write_atomic("$dir$name", text)? }
+        std.sys.Fs.write_atomic(done, "")?
+    } catch { std.sys.IoError { path, kind } => fail Stop { message: "could not write the worker to $path: $kind" } }
+    dir
+}
+
+priv fn find_config(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for name in CONFIG_NAMES {
+        for end in CONFIG_ENDS {
+            let path = "$dir/$name$end"
+            if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// What to say when `node` is too old.
+pub fn needs_newer(node: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(node)
+    std.sys.arg(mut cmd, "--version")
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let found = if output is .Some(o) { o.stdout.trim() } else { "older" }
+    "needs Node 24.12 or later, but $node is $found (BLOODY_VITEST_NODE can name another)"
+}
+
+/// Evaluates the config file in Node and reads back the settings that are known here.
+priv fn load_config(node: str, runtime: str, cache: str, path: str, dir: str) -> ConfigFile needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(node)
+    for word in ["--no-warnings", "${runtime}worker.mjs", "config"] { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, cache)
+    std.sys.in_dir(mut cmd, dir)
+    let output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "could not start $node: $kind" } }
+    if output.status == .Code(TOO_OLD) { fail Stop { message: needs_newer(node) } }
+    for line in output.stdout.split("\n") {
+        let at: Option<u64> = try line.find("\u{1e}")
+        if at is .Some(mark) {
+            let body = line[(mark + 1)..line.len()]
+            if message_kind(body) == "config" {
+                if message_field<ConfigFile>(body, "config") is .Some(found) { return found }
+                fail Stop { message: "$path has a setting of a type Bloody Vitest does not expect" }
+            }
+            if message_field<Failure>(body, "error") is .Some(e) { fail Stop { message: "could not load $path\n${e.stack}" } }
+        }
+    }
+    fail Stop { message: "could not load $path\n${output.stderr}" }
+}
+
+priv fn terminal_width() -> u64 needs { std.sys.Fs, std.sys.Tty } {
+    try {
+        let fd = std.sys.Fs.open("/dev/tty", .Read)?
+        let size: Option<std.sys.Winsize> = try std.sys.Tty.winsize(fd)
+        std.sys.Fs.close_quiet(move fd)
+        if size is .Some(w) { if w.cols == 0 { 80 } else { std.num.max(w.cols.to_u64(), 20) } } else { 80 }
+    } catch { std.sys.IoError { .. } => 80 }
+}

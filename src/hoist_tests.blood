@@ -1,0 +1,68 @@
+namespace bvitest
+
+priv fn hoisted(source: str) -> str {
+    if hoist(source) is .Some(r) { r.code.clone() } else { "" }
+}
+
+priv fn before(text: str, first: str, second: str) -> bool {
+    (text.find(first) ?? std.u64.MAX) < (text.find(second) ?? 0)
+}
+
+test "a file without mocks is left alone" {
+    assert hoist("import {a} from './a.js'\nconst vi = 1") is .None
+    assert hoist("// vi.mock('./a.js')\nconst s = `vi.mock(`; const v = vi") is .None
+}
+
+test "mocks move above the imports they affect" {
+    let code = hoisted("import {vi} from 'vitest';\nimport def, {a, b as c} from './x.js';\nimport * as ns from \"./y.js\";\nvi.mock('./x.js', () => ({a: 1}));\ntest(a);\n")
+    assert before(code, "vi.mock('./x.js'", "__bvimport__(import.meta.url, './x.js')")
+    assert code.contains("let {default: def, a, b: c} = __bv27;")
+    assert code.contains("const ns = await __bvimport__(import.meta.url, \"./y.js\");")
+    assert code.contains("import {vi} from 'vitest';")
+    assert !code.contains("import def")
+}
+
+test "vi.hoisted takes its declaration along" {
+    let code = hoisted("import {x} from './x'\nconst other = 1\nconst {fn} = await vi.hoisted(async () => ({fn: 1}))\nuse(other)")
+    assert before(code, "const {fn} = await vi.hoisted", "let {x} =")
+    assert before(code, "let {x} =", "const other = 1")
+}
+
+test "types vanish and type arguments are stepped over" {
+    let code = hoisted("import type {T} from './t'\nimport {type U, v} from './u'\nvi.mock<typeof import('./u')>('./u', () => ({v: 1}))\n")
+    assert !code.contains("./t")
+    assert code.contains("= await __bvimport__(import.meta.url, './u'); let {v} =")
+}
+
+test "a module named by an import call is not loaded, and other dynamic imports are routed" {
+    let code = hoisted("vi.mock(import('./x.js'), () => ({}))\nconst m = await import('./y.js')")
+    assert code.contains("vi.mock('./x.js', () => ({}))")
+    assert code.contains("await __bvimport__(import.meta.url, './y.js')")
+}
+
+test "quotes, comments, templates and regular expressions do not confuse the lexer" {
+    let code = hoisted("import {a} from './a'\nconst r = /['\"`{]/g; const t = `$${ {b: '}'} } vi.mock('no')`\n/* vi.mock('no') */ vi.mock('./a')\nconst d = 4 / 2 / 1\n")
+    assert before(code, "vi.mock('./a')", "let {a} =")
+    assert code.contains("vi.mock('no')`")
+}
+
+test "positions map back to the original" {
+    let source = "import {vi} from 'vitest'\nimport {a} from './a'\nvi.mock('./a', () => {\n  return {a: 1}\n})\ntest('x', () => fail())\n"
+    let r = hoist(source) ?? Rewrite { code: "", pieces: [], original: "" }
+    for word in ["fail()", "return {a", "test('x'"] {
+        let (line, col) = line_col(r.code, r.code.find(word)?)
+        let (want_line, want_col) = line_col(source, source.find(word)?)
+        let (got_line, got_col) = r.origin(line, col)
+        assert got_line == want_line && got_col == want_col
+    }
+}
+
+test "spacing inside the call does not hide a mock" {
+    assert before(hoisted("import {a} from './a'\n\tvi.mock ('./a')\n"), "vi.mock ('./a')", "let {a} =")
+}
+
+test "import types are not calls" {
+    let code = hoisted("vi.mock('./a', async (original) => ({...(await original<typeof import('./a')>())}))\nlet x: import('./b').B\nimport('./c').then(f)\n")
+    assert code.contains("original<typeof import('./a')>()") && code.contains("let x: import('./b').B")
+    assert code.contains("__bvimport__(import.meta.url, './c').then(f)")
+}

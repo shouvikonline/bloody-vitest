@@ -1,0 +1,9 @@
+namespace bvitest
+
+test "highlighting only adds colors" {
+    let source = "import {a} from './a' // why\nconst t = `x $${a + 1} y`\n/* two\n lines */ f(/re/g, 1.5, New)\n"
+    let colored = highlight(source, Paint { on: true })
+    assert strip_color(colored) == source
+    assert colored.contains("\u{1b}[35mimport\u{1b}[39m") && colored.contains("\u{1b}[34mf\u{1b}[39m(")
+    for line in colored.split("\n") { assert line.split("\u{1b}[39m").len() == line.split("\u{1b}[").len() / 2 + 1 }
+}

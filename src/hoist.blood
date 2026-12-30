@@ -1,0 +1,284 @@
+/// Moves `vi.mock` and `vi.hoisted` above the imports they affect. ES modules run their imports
+/// first, so a file that mocks has its other imports turned into awaited calls placed after the
+/// mocks. The result keeps a map back to the original, which stack traces are read through.
+namespace bvitest
+
+/// `len` bytes at `out` in the rewritten text came from `from`; `len == 0` marks generated text.
+@derive(Copy)
+pub struct Piece { out: u64, from: u64, len: u64 }
+
+/// A rewritten source and its way back.
+pub struct Rewrite { code: str, pieces: Vec<Piece>, original: str }
+
+struct Import { start: u64, end: u64, call: str }
+
+@derive(Copy)
+struct Range { start: u64, end: u64 }
+
+struct Edit { start: u64, end: u64, text: str }
+
+/// The rewritten file, or `.None` when it has nothing to hoist and can run as written.
+pub fn hoist(source: str) -> Option<Rewrite> {
+    if !source.contains("vi") || !mentions_mock(source) { return .None }
+    let tokens = tokenize(source)
+    let imports: Vec<Import> = []
+    let hoisted: Vec<Range> = []
+    let edits: Vec<Edit> = []
+    let depth: u64 = 0
+    let declared: Option<u64> = .None
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind == .Punct {
+            let c = source.byte(t.start)
+            if c == '(' || c == '[' || c == '{' { depth += 1 }
+            if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+            if c == ';' && depth == 0 { declared = .None }
+            i += 1
+            continue
+        }
+        if t.kind != .Word || follows_dot(source, tokens, i) {
+            i += 1
+            continue
+        }
+        if t.is(source, "import") {
+            if next_is(source, tokens, i + 1, "(") {
+                if !is_type_import(source, tokens, i) { edits.push(Edit { start: t.start, end: tokens[i + 1].end, text: "__bvimport__(import.meta.url, " }) }
+            } else if depth == 0 && !next_is(source, tokens, i + 1, ".") {
+                let last = import_end(source, tokens, i)
+                if read_import(source, tokens, i, last) is .Some(found) { imports.push(found) }
+                i = last + 1
+                continue
+            }
+        } else if depth == 0 && (t.is(source, "const") || t.is(source, "let") || t.is(source, "var")) {
+            declared = .Some(i)
+        } else if (t.is(source, "vi") || t.is(source, "vitest")) && later_mock(source, tokens, i) is .Some(open) {
+            // Nothing to move, but the same way of naming a module.
+            let inner = closing(source, tokens, open + 2)
+            edits.push(Edit { start: tokens[open + 1].start, end: tokens[open + 2].end, text: "" })
+            edits.push(Edit { start: tokens[inner].start, end: tokens[inner].end, text: "" })
+            i = open + 3
+            depth += 1
+            continue
+        } else if t.is(source, "vi") || t.is(source, "vitest") {
+            if hoisted_call(source, tokens, i) is .Some(open) {
+                let close = closing(source, tokens, open)
+                let first = statement_start(source, tokens, i, declared)
+                let end = if next_is(source, tokens, close + 1, ";") { tokens[close + 1].end } else { tokens[close].end }
+                hoisted.push(Range { start: tokens[first].start, end })
+                // `vi.mock(import('./x'))` names a module; it must not load it.
+                if next_is(source, tokens, open + 1, "import") && next_is(source, tokens, open + 2, "(") {
+                    let inner = closing(source, tokens, open + 2)
+                    edits.push(Edit { start: tokens[open + 1].start, end: tokens[open + 2].end, text: "" })
+                    edits.push(Edit { start: tokens[inner].start, end: tokens[inner].end, text: "" })
+                    i = open + 3
+                    depth += 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if hoisted.is_empty() && edits.is_empty() { return .None }
+    .Some(assemble(source, imports, outermost(hoisted), edits))
+}
+
+priv fn mentions_mock(source: str) -> bool {
+    for name in ["mock", "hoisted", "unmock", "doMock"] {
+        if source.contains(".$name") { return true }
+    }
+    false
+}
+
+priv fn next_is(source: str, tokens: Vec<Token>, i: u64, text: str) -> bool {
+    i < tokens.len() && tokens[i].is(source, text)
+}
+
+/// `typeof import('./x')` and `import('./x').Name` are types. A promise only has its three methods.
+priv fn is_type_import(source: str, tokens: Vec<Token>, i: u64) -> bool {
+    if i > 0 && tokens[i - 1].is(source, "typeof") { return true }
+    let end = closing(source, tokens, i + 1)
+    if next_is(source, tokens, end + 1, "[") { return true }
+    if !next_is(source, tokens, end + 1, ".") || end + 2 >= tokens.len() { return false }
+    let member = tokens[end + 2]
+    !(member.is(source, "then") || member.is(source, "catch") || member.is(source, "finally"))
+}
+
+priv fn follows_dot(source: str, tokens: Vec<Token>, i: u64) -> bool {
+    i > 0 && (tokens[i - 1].is(source, ".") || tokens[i - 1].is(source, "?."))
+}
+
+/// For `vi.mock(` and its kin, the index of the opening parenthesis.
+priv fn hoisted_call(source: str, tokens: Vec<Token>, i: u64) -> Option<u64> {
+    if !next_is(source, tokens, i + 1, ".") || i + 3 >= tokens.len() { return .None }
+    let name = tokens[i + 2]
+    if !(name.is(source, "mock") || name.is(source, "unmock") || name.is(source, "hoisted")) { return .None }
+    let at = i + 3
+    if tokens[at].is(source, "<") {
+        let depth: u64 = 0
+        while at < tokens.len() {
+            if tokens[at].is(source, "<") { depth += 1 }
+            if tokens[at].is(source, ">") { depth -= 1 }
+            at += 1
+            if depth == 0 { break }
+        }
+    }
+    if next_is(source, tokens, at, "(") { .Some(at) } else { .None }
+}
+
+/// For `vi.doMock(import('./x')` and `vi.doUnmock(import('./x')`, the first parenthesis.
+priv fn later_mock(source: str, tokens: Vec<Token>, i: u64) -> Option<u64> {
+    if !next_is(source, tokens, i + 1, ".") || i + 5 >= tokens.len() { return .None }
+    let name = tokens[i + 2]
+    if !(name.is(source, "doMock") || name.is(source, "doUnmock")) { return .None }
+    if next_is(source, tokens, i + 3, "(") && next_is(source, tokens, i + 4, "import") && next_is(source, tokens, i + 5, "(") { .Some(i + 3) } else { .None }
+}
+
+/// Where the statement holding the call begins, so `const {a} = await vi.hoisted(..)` moves whole.
+priv fn statement_start(source: str, tokens: Vec<Token>, call: u64, declared: Option<u64>) -> u64 {
+    let at = call
+    if at > 0 && tokens[at - 1].is(source, "await") { at -= 1 }
+    if at > 0 && tokens[at - 1].is(source, "=") {
+        if declared is .Some(first) { return first }
+    }
+    at
+}
+
+priv fn import_end(source: str, tokens: Vec<Token>, start: u64) -> u64 {
+    let i = start + 1
+    while i < tokens.len() && tokens[i].kind != .Text { i += 1 }
+    if next_is(source, tokens, i + 1, "with") || next_is(source, tokens, i + 1, "assert") {
+        if next_is(source, tokens, i + 2, "{") { i = closing(source, tokens, i + 2) }
+    }
+    if next_is(source, tokens, i + 1, ";") { i += 1 }
+    std.num.min(i, tokens.len() - 1)
+}
+
+/// The awaited form of one import. Type-only imports become nothing, and vitest's stays as it is.
+priv fn read_import(source: str, tokens: Vec<Token>, first: u64, last: u64) -> Option<Import> {
+    let at = first + 1
+    while at <= last && tokens[at].kind != .Text { at += 1 }
+    if at > last { return .None }
+    let path = cut(source, tokens[at].start, tokens[at].end)
+    let start = tokens[first].start
+    let end = tokens[last].end
+    if path == "'vitest'" || path == "\"vitest\"" { return .None }
+    if next_is(source, tokens, first + 1, "type") && !next_is(source, tokens, first + 2, "from") && !next_is(source, tokens, first + 2, ",") {
+        return .Some(Import { start, end, call: "" })
+    }
+    let load = "await __bvimport__(import.meta.url, $path);"
+    let space = "__bv$start"
+    let call: str = ""
+    let names: Vec<str> = []
+    let i = first + 1
+    while i < at {
+        let t = tokens[i]
+        if t.is(source, "*") {
+            let name = cut(source, tokens[i + 2].start, tokens[i + 2].end)
+            call.push("const $name = $load ")
+            i += 3
+        } else if t.is(source, "{") {
+            let close = closing(source, tokens, i)
+            for name in named(source, tokens, i + 1, close) { names.push(name.clone()) }
+            i = close + 1
+        } else {
+            if t.kind == .Word && !t.is(source, "from") { names.push("default: ${cut(source, t.start, t.end)}") }
+            i += 1
+        }
+    }
+    // Variables, not bindings, so they are read again when a spy replaces the export.
+    if !names.is_empty() {
+        let list = std.text.join(names, ", ")
+        call.push("const $space = $load let {$list} = $space; __bvlive__(() => { ({$list} = $space); }); ")
+    }
+    if call.is_empty() { call = load }
+    .Some(Import { start, end, call })
+}
+
+priv fn named(source: str, tokens: Vec<Token>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < to {
+        let end = i
+        while end < to && !tokens[end].is(source, ",") { end += 1 }
+        let typed = tokens[i].is(source, "type") && end - i > 1 && !tokens[i + 1].is(source, "as")
+        if !typed && end > i {
+            let name = cut(source, tokens[i].start, tokens[i].end)
+            out.push(if end - i >= 3 { "$name: ${cut(source, tokens[end - 1].start, tokens[end - 1].end)}" } else { name })
+        }
+        i = end + 1
+    }
+    out
+}
+
+/// Drops ranges inside other ranges: a `vi.hoisted` within a `vi.mock` factory moves with it.
+priv fn outermost(ranges: Vec<Range>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    for r in ranges {
+        if !out.is_empty() && r.end <= out[out.len() - 1].end { continue }
+        out.push(r)
+    }
+    out
+}
+
+priv fn assemble(source: str, imports: Vec<Import>, hoisted: Vec<Range>, edits: Vec<Edit>) -> Rewrite {
+    let w = Writer { code: "", pieces: [] }
+    let start: u64 = if source.starts_with("#!") { source.find("\n") ?? source.len() } else { 0 }
+    w.transfer(source, 0, start, edits)
+    for r in hoisted {
+        w.transfer(source, r.start, r.end, edits)
+        w.generate(";", r.end)
+    }
+    let gone: Vec<Range> = []
+    for r in hoisted { gone.push(r) }
+    if !hoisted.is_empty() {
+        for m in imports {
+            w.generate(m.call, m.start)
+            gone.push(Range { start: m.start, end: m.end })
+        }
+    }
+    gone.sort_by { a, b => a.start.cmp(b.start) }
+    let at = start
+    for r in gone {
+        w.transfer(source, at, r.start, edits)
+        w.generate(";", r.start)
+        at = std.num.max(at, r.end)
+    }
+    w.transfer(source, at, source.len(), edits)
+    Rewrite { code: w.code.clone(), pieces: w.pieces.clone(), original: source.clone() }
+}
+
+struct Writer { code: str, pieces: Vec<Piece> }
+
+fn Writer.generate(mut w: Writer, text: str, from: u64) {
+    w.pieces.push(Piece { out: w.code.len(), from, len: 0 })
+    w.code.push(text)
+}
+
+/// Copies a range of the original, applying the edits that fall inside it.
+fn Writer.transfer(mut w: Writer, source: str, from: u64, to: u64, edits: Vec<Edit>) {
+    let at = from
+    for e in edits {
+        if e.start < at || e.end > to { continue }
+        w.keep(source, at, e.start)
+        w.generate(e.text, e.start)
+        at = e.end
+    }
+    w.keep(source, at, to)
+}
+
+fn Writer.keep(mut w: Writer, source: str, from: u64, to: u64) {
+    if from >= to { return }
+    w.pieces.push(Piece { out: w.code.len(), from, len: to - from })
+    w.code.push(source[from..to])
+}
+
+/// Where a position in the rewritten text sits in the original.
+pub fn Rewrite.origin(r: Rewrite, line: u64, col: u64) -> (u64, u64) {
+    let at = offset_of(r.code, line, col)
+    let best = Piece { out: 0, from: 0, len: 0 }
+    for p in r.pieces {
+        if p.out <= at { best = p }
+    }
+    line_col(r.original, best.from + std.num.min(at - best.out, best.len))
+}

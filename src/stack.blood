@@ -1,0 +1,103 @@
+/// Stack traces: reading V8's frames, dropping the runner's own, and showing the source around one.
+namespace bvitest
+
+/// One call in a stack trace, in the original file's coordinates.
+pub struct Frame { method: str, file: str, line: u64, col: u64 }
+
+/// What reading a stack needs: where the project and the runtime are, which files were rewritten, and
+/// the text of those that changed on disk since they ran.
+pub struct Sources { root: str, runtime: str, rewrites: Map<str, Rewrite>, before: Map<str, str> = [] }
+
+/// A file as it was when its tests ran.
+pub fn Sources.text(s: Sources, path: str) -> str needs { std.sys.Fs } {
+    s.before.get(path) ?? std.sys.Fs.read_text(path) ?? ""
+}
+
+/// The user's frames of a V8 stack, outermost last.
+pub fn Sources.frames(s: Sources, stack: str) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for line in stack.split("\n") {
+        if parse_frame(line.trim()) is .Some(f) {
+            if f.file.starts_with(s.runtime) || f.file.starts_with("node:") || !f.file.starts_with("/") { continue }
+            let (at_line, at_col) = if s.rewrites.get_view(f.file) is .Some(r) { r.origin(f.line, f.col) } else { (f.line, f.col) }
+            out.push(Frame { method: f.method.clone(), file: f.file.clone(), line: at_line, col: at_col })
+        }
+    }
+    out
+}
+
+/// `at method (file:line:col)`, `at file:line:col` or `at async method (..)`.
+priv fn parse_frame(line: str) -> Option<Frame> {
+    if !line.starts_with("at ") { return .None }
+    let rest = cut(line, 3, line.len())
+    let method: str = ""
+    let place = rest.clone()
+    if rest.ends_with(")") {
+        let open = try rest.rfind(" (")
+        if open is .Ok(at) {
+            method = cut(rest, 0, at)
+            place = cut(rest, at + 2, rest.len() - 1)
+        }
+    }
+    if method.starts_with("async ") { method = cut(method, 6, method.len()) }
+    if method == "<anonymous>" { method = "" }
+    if place.starts_with("async ") { place = cut(place, 6, place.len()) }
+    let col_at = try place.rfind(":")
+    let .Ok(c) = col_at else { return .None }
+    let col = std.num.parse_u64(place[(c + 1)..place.len()]) ?? return .None
+    let head = cut(place, 0, c)
+    let line_at = try head.rfind(":")
+    let .Ok(l) = line_at else { return .None }
+    let number = std.num.parse_u64(head[(l + 1)..head.len()]) ?? return .None
+    .Some(Frame { method, file: file_of(cut(head, 0, l)), line: number, col })
+}
+
+/// A path from a `file:` URL, without the marks the loader adds.
+pub fn file_of(url: str) -> str {
+    let path = url.clone()
+    if url.starts_with("file://") {
+        let plain: str = ""
+        path = if (try std.url.decode_component(url[7..url.len()], mut plain)) is .Ok(_) { plain } else { cut(url, 7, url.len()) }
+    }
+    for mark in ["?bv", "&bv"] {
+        if (try path.find(mark)) is .Ok(at) { return cut(path, 0, at) }
+    }
+    path
+}
+
+pub fn Frame.show(f: Frame, root: str, p: Paint, near: bool) -> str {
+    let place = "${relative_to(root, f.file)}:${p.dim("${f.line}:${f.col}")}"
+    let text = if f.method.is_empty() { place } else { "${f.method} $place" }
+    let line = " ${p.dim("❯")} $text"
+    if near { p.cyan(line) } else { p.gray(line) }
+}
+
+/// The lines around a position with a caret under it, or nothing for minified code.
+pub fn code_frame(source: str, line: u64, col: u64, width: u64, p: Paint) -> str {
+    let lines = source.split("\n")
+    let colored = if p.on { highlight(source, p).split("\n") } else { lines.clone() }
+    if line == 0 || line > lines.len() { return "" }
+    let out: Vec<str> = []
+    let from = if line > 3 { line - 2 } else { 1 }
+    for n in from..(std.num.min(line + 2, lines.len()) + 1) {
+        let text = lines[n - 1].trim_end().replace("\t", " ")
+        if text.len() > 200 { return "" }
+        let gutter = p.gray("${pad_left("$n", 3)}|")
+        out.push(if text.is_empty() { "    $gutter" } else { "    $gutter ${if text.char_count() > width { clip(text, width) } else { colored[n - 1].trim_end().replace("\t", " ") }}" })
+        if n == line { out.push("    ${p.gray("   |")}${spaces(col)}${p.red("^")}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// `text` cut to `width` characters, ending in an ellipsis when it was longer.
+pub fn clip(text: str, width: u64) -> str {
+    if text.char_count() <= width { return text.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        n += 1
+        if n >= width { break }
+        out.push_scalar(c)
+    }
+    "$out…"
+}

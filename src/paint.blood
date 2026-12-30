@@ -1,0 +1,36 @@
+/// Terminal colors, which are plain text when the output is not a terminal.
+namespace bvitest
+
+@derive(Copy)
+pub struct Paint { on: bool }
+
+priv fn wrap(p: Paint, open: str, close: str, s: str) -> str { if p.on { "\u{1b}[${open}m$s\u{1b}[${close}m" } else { s.clone() } }
+
+pub fn Paint.bold(p: Paint, s: str) -> str { wrap(p, "1", "22", s) }
+pub fn Paint.dim(p: Paint, s: str) -> str { wrap(p, "2", "22", s) }
+pub fn Paint.inverse(p: Paint, s: str) -> str { wrap(p, "7", "27", s) }
+pub fn Paint.black(p: Paint, s: str) -> str { wrap(p, "30", "39", s) }
+pub fn Paint.red(p: Paint, s: str) -> str { wrap(p, "31", "39", s) }
+pub fn Paint.green(p: Paint, s: str) -> str { wrap(p, "32", "39", s) }
+pub fn Paint.yellow(p: Paint, s: str) -> str { wrap(p, "33", "39", s) }
+pub fn Paint.blue(p: Paint, s: str) -> str { wrap(p, "34", "39", s) }
+pub fn Paint.cyan(p: Paint, s: str) -> str { wrap(p, "36", "39", s) }
+pub fn Paint.gray(p: Paint, s: str) -> str { wrap(p, "90", "39", s) }
+pub fn Paint.on_red(p: Paint, s: str) -> str { wrap(p, "41", "49", s) }
+pub fn Paint.on_cyan(p: Paint, s: str) -> str { wrap(p, "46", "49", s) }
+pub fn Paint.on_blue(p: Paint, s: str) -> str { wrap(p, "44", "49", s) }
+pub fn Paint.on_green(p: Paint, s: str) -> str { wrap(p, "42", "49", s) }
+
+/// `text` without terminal color codes.
+pub fn strip_color(text: str) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    while (try text.find_from("\u{1b}[", kept)) is .Ok(at) {
+        out.push(text[kept..at])
+        let end = at + 2
+        while end < text.len() && !std.text.is_ascii_alpha(text.byte(end)) { end += 1 }
+        kept = std.num.min(end + 1, text.len())
+    }
+    out.push(text[kept..text.len()])
+    out
+}

@@ -1,0 +1,14 @@
+{
+  "name": "bloody-vitest",
+  "version": "0.0.0",
+  "description": "Runs vitest tests as they are, in a fraction of the time",
+  "keywords": ["vitest", "test", "testing", "test-runner", "blood"],
+  "license": "MIT",
+  "bin": {"bloody-vitest": "bin/bloody-vitest"},
+  "files": ["bin", "programs", "NOTICES.txt"],
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "engines": {"node": ">=24.12"},
+  "preferUnplugged": true,
+  "publishConfig": {"access": "public", "registry": "https://registry.npmjs.org/"}
+}

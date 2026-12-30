@@ -1,0 +1,154 @@
+/// The glob dialect vitest's `include` and `exclude` use: `**`, `*`, `?`, `[ab]`, `{a,b}`,
+/// `?(a|b)` and `@(a|b)`. Alternatives are expanded once, so matching has only wildcards left.
+namespace bvitest
+
+/// A pattern uses syntax this matcher does not have.
+pub struct BadGlob { pattern: str, why: str }
+
+/// Compiled patterns; a path matches when any of them does.
+pub struct GlobSet { patterns: Vec<str> }
+
+/// Compiles `sources`, expanding every alternative.
+pub fn GlobSet.compile(sources: Vec<str>) -> GlobSet fails { BadGlob } {
+    let patterns: Vec<str> = []
+    for source in sources {
+        let clean = source.strip_prefix("./") ?? source.clone()
+        for piece in expand(clean, source)? { patterns.push(piece.clone()) }
+    }
+    GlobSet { patterns }
+}
+
+pub fn GlobSet.matches(set: GlobSet, path: str) -> bool {
+    for pattern in set.patterns {
+        if glob_at(pattern, 0, path, 0) { return true }
+    }
+    false
+}
+
+/// Whether everything under the directory `path` matches, so a walk can skip it.
+pub fn GlobSet.covers(set: GlobSet, path: str) -> bool {
+    for pattern in set.patterns {
+        if pattern.ends_with("/**") && glob_at(pattern, 0, "$path/x", 0) { return true }
+    }
+    false
+}
+
+priv fn expand(pattern: str, source: str) -> Vec<str> fails { BadGlob } {
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        let next: u8 = if i + 1 < pattern.len() { pattern.byte(i + 1) } else { 0 }
+        if (c == '+' || c == '*' || c == '!') && next == '(' {
+            fail BadGlob { pattern: source.clone(), why: "`+(..)`, `*(..)` and `!(..)` are not supported" }
+        }
+        let group = (c == '?' || c == '@') && next == '('
+        if c != '{' && !group { continue }
+        let open = if group { i + 1 } else { i }
+        let sep: u8 = if group { '|' } else { ',' }
+        let parts = split_group(pattern, open, sep, source)?
+        let head: str = pattern[0..i]
+        let tail: str = pattern[parts.end..pattern.len()]
+        let out: Vec<str> = []
+        if c == '?' {
+            for rest in expand("$head$tail", source)? { out.push(rest.clone()) }
+        }
+        for item in parts.items {
+            for rest in expand("$head$item$tail", source)? { out.push(rest.clone()) }
+        }
+        return out
+    }
+    [pattern.clone()]
+}
+
+struct Group { items: Vec<str>, end: u64 }
+
+priv fn split_group(pattern: str, open: u64, sep: u8, source: str) -> Group fails { BadGlob } {
+    let items: Vec<str> = []
+    let depth: u64 = 0
+    let from = open + 1
+    for i in open..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '{' || c == '(' { depth += 1 }
+        if c == '}' || c == ')' {
+            depth -= 1
+            if depth == 0 {
+                items.push(cut(pattern, from, i))
+                return Group { items, end: i + 1 }
+            }
+        }
+        if c == sep && depth == 1 {
+            items.push(cut(pattern, from, i))
+            from = i + 1
+        }
+    }
+    fail BadGlob { pattern: source.clone(), why: "a group is never closed" }
+}
+
+priv fn glob_at(p: str, p0: u64, s: str, s0: u64) -> bool {
+    let i = p0
+    let j = s0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' {
+            // `**` crosses folders only as a whole segment; in `**.test.ts` it is the same as `*`.
+            let double = i + 1 < p.len() && p.byte(i + 1) == '*'
+            let deep = double && (i == 0 || p.byte(i - 1) == '/') && (i + 2 >= p.len() || p.byte(i + 2) == '/')
+            if double && !deep {
+                i += 1
+                continue
+            }
+            if deep {
+                if i + 2 >= p.len() { return true }
+                let after = i + 3
+                if glob_at(p, after, s, j) { return true }
+                for k in j..s.len() {
+                    if s.byte(k) == '/' && glob_at(p, after, s, k + 1) { return true }
+                }
+                return false
+            }
+            for k in j..(s.len() + 1) {
+                if glob_at(p, i + 1, s, k) { return true }
+                if k < s.len() && s.byte(k) == '/' { return false }
+            }
+            return false
+        }
+        if j >= s.len() { return false }
+        let d = s.byte(j)
+        if c == '?' {
+            if d == '/' { return false }
+            i += 1
+        } else if c == '[' {
+            let close = i + 1
+            while close < p.len() && p.byte(close) != ']' { close += 1 }
+            if close >= p.len() {
+                if d != '[' { return false }
+                i += 1
+            } else {
+                if !in_class(p, i + 1, close, d) { return false }
+                i = close + 1
+            }
+        } else {
+            let at = if c == '\\' && i + 1 < p.len() { i + 1 } else { i }
+            if p.byte(at) != d { return false }
+            i = at + 1
+        }
+        j += 1
+    }
+    j == s.len()
+}
+
+priv fn in_class(p: str, from: u64, to: u64, c: u8) -> bool {
+    let i = from
+    let negate = i < to && (p.byte(i) == '!' || p.byte(i) == '^')
+    if negate { i += 1 }
+    let found = false
+    while i < to {
+        if i + 2 < to && p.byte(i + 1) == '-' {
+            if c >= p.byte(i) && c <= p.byte(i + 2) { found = true }
+            i += 3
+        } else {
+            if p.byte(i) == c { found = true }
+            i += 1
+        }
+    }
+    found != negate
+}

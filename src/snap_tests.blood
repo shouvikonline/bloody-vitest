@@ -1,0 +1,41 @@
+namespace bvitest
+
+const SAMPLE: str = r#"// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`object 1`] = `
+{
+  "re": /x/g,
+}
+`;
+
+exports[`two in one > named 1`] = `Map {}`;
+
+exports[`two in one 1`] = `"text with \`ticks\` and \${dollar} \\ slash"`;
+"#
+
+test "a snapshot file survives a round trip" {
+    let file = parse_snap(SAMPLE)
+    assert file.keys.len() == 3
+    assert file.keys[1] == "two in one > named 1"
+    assert file.values[2].contains("`ticks` and $${dollar} \\ slash")
+    assert format_snap(file) == SAMPLE
+}
+
+test "names sort with their numbers in order" {
+    let file = SnapFile { keys: ["a 10", "a 9", "a > b 1", "a 1", "B 1"], values: ["", "", "", "", ""] }
+    let sorted = parse_snap(format_snap(file))
+    assert sorted.keys == ["B 1", "a > b 1", "a 1", "a 9", "a 10"]
+}
+
+test "inline snapshots are inserted, replaced and indented" {
+    let source = "test(() => {\n  expect(a).toMatchInlineSnapshot()\n  expect(b).toMatchInlineSnapshot(`old`)\n  expect(c).toMatchInlineSnapshot({id: 1})\n})\n"
+    let edits: Vec<InlineEdit> = [
+        InlineEdit { at: source.find("toMatch")?, matcher: "toMatchInlineSnapshot", snapshot: "\n{\n  \"x\": 1,\n}\n" },
+        InlineEdit { at: source.find("toMatchInlineSnapshot(`old")?, matcher: "toMatchInlineSnapshot", snapshot: "\"new\"" },
+        InlineEdit { at: source.find("toMatchInlineSnapshot({")?, matcher: "toMatchInlineSnapshot", snapshot: "3" },
+    ]
+    let out = write_inline(source, edits)
+    assert out.contains("expect(a).toMatchInlineSnapshot(`\n    {\n      \"x\": 1,\n    }\n  `)")
+    assert out.contains("expect(b).toMatchInlineSnapshot(`\"new\"`)")
+    assert out.contains("expect(c).toMatchInlineSnapshot({id: 1}, `3`)")
+}

@@ -1,0 +1,8 @@
+/// Bloody Vitest, `bvitest` in the code: a test runner for JavaScript and TypeScript that speaks vitest's API. The host here
+/// finds files, schedules workers, rewrites mocks, stores snapshots and reports; Node runs the tests.
+Package {
+    name: "bvitest"
+    version: "0.1.0"
+    src: "src"
+    entry: "bvitest.main"
+}

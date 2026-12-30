@@ -1,0 +1,218 @@
+/// One run of the suite: start the lanes, follow their events, write snapshots, add everything up.
+namespace bvitest
+
+/// What stays the same between runs in watch mode.
+pub struct Session { node: str, runtime: str, cache: str, settings: Settings, paint: Paint, columns: u64 }
+
+pub fn Session.printer(s: Session, rewrites: Map<str, Rewrite>) -> ErrorPrinter {
+    let sources = Sources { root: s.settings.root.clone(), runtime: s.runtime.clone(), rewrites: rewrites.clone() }
+    ErrorPrinter { sources, paint: s.paint, width: if s.columns > 30 { s.columns - 9 } else { 71 } }
+}
+
+/// Runs `files` and reports them. `update` rewrites snapshots; `watching` changes the banner.
+pub fn Session.run(s: Session, files: Vec<Spec>, style: str, tty: bool) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let set = s.settings
+    let started = std.perf.now_ns()
+    let started_ms = std.time.wall_ns() / 1_000_000
+    let printer = s.printer([])
+    let console = Console { style: style.clone(), paint: s.paint, tty, columns: s.columns, slow_ms: set.slow_ms, hide_skipped: set.hide_skipped, silent: set.silent.clone(), printer, show_passed: tty && files.len() <= 1 }
+    let secret = std.crypto.Sha1.new()
+    secret.update("$started ${set.root}")
+    let token = std.text.to_hex(secret.finish().to_vec())
+    let pool = Pool {
+        node: s.node.clone()
+        script: "${s.runtime}worker.mjs"
+        root: set.root.clone()
+        config: std.json.encode(ConfigMessage { token: token.clone(), archives: check_archives(s.cache, set.root, started_ms), config: set.worker.clone() })
+        token
+        setup: read_setup(set.setup)
+        isolate: set.isolate && !set.contexts && !set.browser
+        contexts: set.contexts || set.browser
+        browser: set.browser
+        bail: set.worker.bail
+        live: style == "verbose" || style == "dot"
+        list: set.verb == .List
+        snapshots: true
+    }
+    let lanes = std.num.min(set.workers, files.len())
+    let progress = Progress { next: Atomic.new(0u64), failed: Atomic.new(0u64) }
+    let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+    let reports: Vec<Option<FileReport>> = [.None for _ in files]
+    let logs: Vec<Vec<LogLine>> = [[] for _ in files]
+    let results: Vec<Option<SnapResult>> = [.None for _ in files]
+    let strays: Vec<Stray> = []
+    let unusable: Option<Option<str>> = .None
+    scope {
+        let crew = fork { pool.run(files, lanes, progress, events) }
+        let open = lanes
+        while open > 0 {
+            let event = events.recv() ?? Event.Closed
+            match event {
+                .Closed => open -= 1
+                .Unusable { why } => unusable = .Some(why.clone())
+                .Rewritten { file, rewrite } => console.printer.sources.rewrites.insert(files[file].path.clone(), rewrite.clone())
+                .Tested { file, result } => console.test_done(relative_to(set.root, files[file].path), result)
+                .Logged { file, log } => {
+                    if !style.is_empty() { console.log(relative_to(set.root, files[file].path), log) }
+                    logs[file].push(log.clone())
+                }
+                .Printed { text } => { if set.silent != "true" { say(text) } }
+                .Strayed { stray } => strays.push(stray.clone())
+                .Died { file, why } => {
+                    strays.push(Stray { kind: "Unhandled Error", file: files[file].path.clone(), error: Failure { name: "Error", message: why.clone() } })
+                    if reports[file] is .None { reports[file] = .Some(lost_file(files[file].path, set.root, why)) }
+                }
+                .Finished { file, done } => {
+                    let path = files[file].path.clone()
+                    let report = FileReport { name: relative_to(set.root, path), path, root: done.root.clone(), timing: done.timing, files: done.files.clone(), logs: logs[file].clone() }
+                    if !style.is_empty() && set.verb != .List { console.file_done(report) }
+                    results[file] = done.snapshot.clone()
+                    reports[file] = .Some(report)
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move crew)
+    }
+    std.sync.Channel.release(move events)
+    // Reports list files by name, however the run ordered them.
+    let order: Vec<u64> = [i for i in 0..files.len()]
+    order.sort_by { a, b => std.text.cmp(files[a].path, files[b].path) }
+    let kept: Vec<FileReport> = []
+    for i in order {
+        if reports[i] is .Some(report) { kept.push(report.clone()) }
+    }
+    let snapshots = SnapTotals {}
+    if set.verb != .List {
+        for i in order {
+            if results[i] is .Some(result) { save_snapshots(files[i].path, result, set.worker.update, mut console.printer.sources, mut snapshots, mut strays) }
+        }
+    }
+    let outcome = Outcome { planned: files.len(), files: kept, strays, snapshots, started_ms, elapsed_ms: (std.perf.now_ns() - started).to_f64() / 1_000_000.0 }
+    if unusable is .Some(why) {
+        outcome.unusable = .Some(why ?? needs_newer(s.node))
+        return outcome
+    }
+    if set.verb == .List {
+        list_tests(outcome)
+        return outcome
+    }
+    if !style.is_empty() { console.finish(outcome, clock_time()) }
+    s.write_reports(outcome, console.printer)
+    s.remember(outcome)
+    outcome
+}
+
+/// `14:05:09` in local time.
+priv fn clock_time() -> str needs { std.sys.Clock } {
+    let local: Option<std.time.DateTime> = try std.time.local(std.sys.Clock.wall())
+    if local is .Some(t) { std.time.format_civil(t, "%H:%M:%S") } else { "" }
+}
+
+/// A file whose worker died before reporting.
+priv fn lost_file(path: str, root: str, why: str) -> FileReport {
+    let error = Failure { name: "Error", message: why.clone() }
+    FileReport { name: relative_to(root, path), path: path.clone(), root: Task { kind: "suite", name: "", state: "fail", errors: [error] }, timing: Timing {}, files: [], logs: [] }
+}
+
+/// Setup files are rewritten like tests, so they may mock too.
+priv fn read_setup(paths: Vec<str>) -> Vec<Setup> needs { std.sys.Fs } {
+    let out: Vec<Setup> = []
+    for path in paths {
+        let source: Option<str> = .None
+        if hoist(std.sys.Fs.read_text(path) ?? "") is .Some(r) { source = .Some(r.code.clone()) }
+        out.push(Setup { path: path.clone(), source })
+    }
+    out
+}
+
+priv fn list_tests(o: Outcome) needs { std.sys.Stdio } {
+    for f in o.files { list_under(f.root, f.name) }
+}
+
+priv fn list_under(suite: Task, path: str) needs { std.sys.Stdio } {
+    for t in suite.tasks {
+        let name = "$path > ${t.name}"
+        if t.kind == "test" { if t.mode == "run" { say("$name\n") } } else { list_under(t, name) }
+    }
+}
+
+// ---- snapshots ----
+
+priv fn save_snapshots(path: str, r: SnapResult, update: str, mut sources: Sources, mut totals: SnapTotals, mut strays: Vec<Stray>) needs { std.sys.Fs } {
+    totals.added += r.added
+    totals.matched += r.matched
+    totals.unmatched += r.unmatched
+    totals.updated += r.updated
+    let file = snap_path(path)
+    totals.unchecked += r.unchecked.len()
+    totals.removed = update == "all"
+    if !r.unchecked.is_empty() { totals.stale.push((path.clone(), r.unchecked.clone())) }
+    if !r.dirty { return }
+    if r.keys.is_empty() {
+        if update == "all" && (try std.sys.Fs.remove(file)) is .Ok(_) { totals.removed_files += 1 }
+    } else {
+        let text = format_snap(SnapFile { keys: r.keys.clone(), values: r.values.clone() })
+        if (std.sys.Fs.read_text(file) ?? "") != text {
+            write_or_fail(file, text, mut strays)
+        }
+    }
+    if r.inline.is_empty() { return }
+    let source = std.sys.Fs.read_text(path) ?? return
+    let edits: Vec<InlineEdit> = []
+    for write in r.inline {
+        for frame in sources.frames(write.stack) {
+            if frame.file != path { continue }
+            edits.push(InlineEdit { at: offset_of(source, frame.line, frame.col), matcher: write.matcher.clone(), snapshot: write.snapshot.clone() })
+            break
+        }
+    }
+    write_or_fail(path, write_inline(source, edits), mut strays)
+    sources.before.insert(path.clone(), source)
+}
+
+/// Writes a file and its directory. A snapshot that cannot be saved fails the run.
+priv fn write_or_fail(path: str, text: str, mut strays: Vec<Stray>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, text)?
+    } catch { std.sys.IoError { kind, .. } => strays.push(Stray { kind: "Snapshot Error", error: Failure { name: "Error", message: "could not write $path: $kind" } }) }
+}
+
+// ---- reports and the memory between runs ----
+
+priv fn Session.write_reports(s: Session, o: Outcome, printer: ErrorPrinter) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let plain = ErrorPrinter { sources: Sources { root: printer.sources.root.clone(), runtime: printer.sources.runtime.clone(), rewrites: printer.sources.rewrites.clone(), before: printer.sources.before.clone() }, paint: Paint { on: false }, width: 71 }
+    for kind in s.settings.reporters {
+        if is_console(kind) { continue }
+        let stamp = std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))
+        let text = render_report(kind, o, plain, s.settings.worker.passWithNoTests, "localhost", stamp)
+        if s.settings.output_for(kind) is .Some(path) {
+            let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")
+            let written = try std.sys.Fs.write_atomic(path, text)
+            let title = if kind == "json" { "JSON" } else if kind == "junit" { "JUNIT" } else { kind.clone() }
+            if written is .Ok(_) { say("$title report written to $path\n") } else { warn("could not write the $kind report to $path\n") }
+        } else {
+            say(text)
+        }
+    }
+}
+
+priv fn Session.memory(s: Session) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(s.settings.root)
+    "${s.cache}results-${std.text.to_hex(h.finish().to_vec())}.json"
+}
+
+pub fn Session.recall(s: Session) -> Vec<Past> needs { std.sys.Fs } {
+    std.json.decode<Vec<Past>>(std.sys.Fs.read_text(s.memory()) ?? "[]") ?? []
+}
+
+priv fn Session.remember(s: Session, o: Outcome) needs { std.sys.Fs } {
+    let past: Map<str, Past> = []
+    for p in s.recall() { past.insert(p.path.clone(), p.clone()) }
+    for f in o.files {
+        let ms = (f.root.duration ?? 0.0) + f.timing.collect + f.timing.setup
+        past.insert(f.path.clone(), Past { path: f.path.clone(), ms, failed: f.root.state == "fail" })
+    }
+    let _ = try std.sys.Fs.write_atomic(s.memory(), std.json.encode(past.values()))
+}

@@ -1,0 +1,31 @@
+/// Keeps the cache from growing for good. What it holds can all be made again.
+namespace bvitest
+
+const DAY: i64 = 86_400_000_000_000
+
+/// Once a day, removes what has not been used for a while. `runtime` is the version in use.
+pub fn tidy(cache: str, runtime: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let marker = "${cache}tidied"
+    if age(marker, now) < DAY { return }
+    let _ = try std.sys.Fs.write_atomic(marker, "")
+    for entry in std.sys.Fs.list(cache) ?? [] {
+        let path = "$cache${entry.name}"
+        if entry.name.starts_with("runtime-") && !runtime.contains(entry.name) { drop_old(path, now, DAY) }
+    }
+    for entry in std.sys.Fs.list("${cache}archives") ?? [] { drop_old("${cache}archives/${entry.name}", now, 30 * DAY) }
+    for group in std.sys.Fs.list("${cache}compiled") ?? [] {
+        let dir = "${cache}compiled/${group.name}"
+        for entry in std.sys.Fs.list(dir) ?? [] { drop_old("$dir/${entry.name}", now, 14 * DAY) }
+    }
+}
+
+/// How long ago a file or folder changed; forever when it is not there.
+priv fn age(path: str, now: i64) -> i64 needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if info is .Some(st) { now - st.modified.ns } else { std.i64.MAX }
+}
+
+priv fn drop_old(path: str, now: i64, limit: i64) needs { std.sys.Fs } {
+    if age(path, now) > limit { let _ = try std.sys.Fs.remove_tree(path) }
+}

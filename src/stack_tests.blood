@@ -1,0 +1,16 @@
+namespace bvitest
+
+priv fn sources() -> Sources { Sources { root: "/p", runtime: "/cache/rt/", rewrites: [] } }
+
+test "frames keep the user's code and drop the runner's" {
+    let stack = "Error: x\n    at explode (file:///p/a%20b.test.js?bvgen=2:4:9)\n    at file:///p/c.js:26:3\n    at async run (file:///cache/rt/runner.mjs:1:1)\n    at node:internal/x:1:2\n    at async Promise.all (index 0)"
+    let frames = sources().frames(stack)
+    assert frames.len() == 2
+    assert frames[0].method == "explode" && frames[0].file == "/p/a b.test.js" && frames[0].line == 4 && frames[0].col == 9
+    assert frames[1].method.is_empty() && frames[1].col == 3
+}
+
+test "a code frame points at the column" {
+    let out = code_frame("a\nb\n  throw x\nd\ne\nf", 3, 9, 75, Paint { on: false })
+    assert out == "      1| a\n      2| b\n      3|   throw x\n       |         ^\n      4| d\n      5| e"
+}

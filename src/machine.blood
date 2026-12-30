@@ -1,0 +1,318 @@
+/// The reporters programs read: `json`, `junit`, `tap`, `tap-flat` and `github-actions`.
+namespace bvitest
+
+const REPORTERS: [str; 11] = ["default", "minimal", "agent", "verbose", "tree", "dot", "json", "junit", "tap", "tap-flat", "github-actions"]
+
+pub fn reporter_names() -> Vec<str> { [name.clone() for name in REPORTERS] }
+
+pub fn is_reporter(name: str) -> bool {
+    for known in REPORTERS {
+        if known == name { return true }
+    }
+    false
+}
+
+pub fn is_console(name: str) -> bool {
+    match name {
+        "default" | "minimal" | "agent" | "verbose" | "tree" | "dot" => true
+        _ => false
+    }
+}
+
+/// `json` and `junit` write a file even when none is named; the rest print.
+pub fn default_output(reporter: str) -> Option<str> {
+    match reporter {
+        "json" => .Some(".vitest/json/output.json")
+        "junit" => .Some(".vitest/junit/output.xml")
+        _ => .None
+    }
+}
+
+/// The full text of a machine-readable report.
+pub fn render_report(kind: str, o: Outcome, w: ErrorPrinter, passes_empty: bool, host: str, stamp: str) -> str needs { std.sys.Fs } {
+    match kind {
+        "json" => json_report(o, w, passes_empty)
+        "junit" => junit_report(o, w, host, stamp)
+        "tap" => tap_report(o, w, false)
+        "tap-flat" => tap_report(o, w, true)
+        _ => github_report(o, w)
+    }
+}
+
+// ---- json ----
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+priv fn quoted_list(items: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in items], ",")}]" }
+
+priv fn json_state(t: Task) -> str {
+    if t.mode == "todo" { return "todo" }
+    if t.mode == "skip" { return "skipped" }
+    match t.state {
+        "pass" => "passed"
+        "fail" => "failed"
+        _ => "pending"
+    }
+}
+
+priv fn count_suites(t: Task, mut all: u64, mut failed: u64, mut waiting: u64) {
+    if t.kind != "suite" { return }
+    all += 1
+    if t.state == "fail" { failed += 1 } else if t.mode == "todo" { waiting += 1 }
+    for child in t.tasks { count_suites(child, mut all, mut failed, mut waiting) }
+}
+
+priv fn json_tests(suite: Task, above: Vec<str>, w: ErrorPrinter, mut out: Vec<str>) {
+    for t in suite.tasks {
+        if t.kind == "suite" {
+            let next = above.clone()
+            next.push(t.name.clone())
+            json_tests(t, next, w, mut out)
+            continue
+        }
+        let full = above.clone()
+        full.push(t.name.clone())
+        let row = "{\"ancestorTitles\":${quoted_list(above)},\"fullName\":${quoted(std.text.join(full, " "))},\"status\":\"${json_state(t)}\",\"title\":${quoted(t.name)}"
+        if t.duration is .Some(ms) { row.push(",\"duration\":${js_number(ms)}") }
+        row.push(",\"failureMessages\":${quoted_list([w.stack_text(e) for e in t.errors])}")
+        if w.sources.frames(t.frame).get_view(0) is .Some(f) { row.push(",\"location\":{\"line\":${f.line},\"column\":${f.col}}") }
+        row.push(",\"meta\":${t.meta},\"tags\":${quoted_list(t.tags)},\"benchmarks\":[]}")
+        out.push(row)
+    }
+}
+
+priv fn time_span(suite: Task, mut first: f64, mut last: f64) {
+    for t in suite.tasks {
+        if t.kind == "suite" {
+            time_span(t, mut first, mut last)
+        } else if t.start is .Some(at) {
+            if first == 0.0 || at < first { first = at }
+            let end = at + (t.duration ?? 0.0)
+            if end > last { last = end }
+        }
+    }
+}
+
+priv fn json_report(o: Outcome, w: ErrorPrinter, passes_empty: bool) -> str {
+    let suites: u64 = 0
+    let failed: u64 = 0
+    let waiting: u64 = 0
+    let t = Tally {}
+    let files: Vec<str> = []
+    for f in o.files {
+        count_suites(f.root, mut suites, mut failed, mut waiting)
+        count_tests(f.root, mut t)
+        let rows: Vec<str> = []
+        json_tests(f.root, [], w, mut rows)
+        let first = 0.0
+        let last = 0.0
+        time_span(f.root, mut first, mut last)
+        if first == 0.0 {
+            first = o.started_ms.to_f64()
+            last = first
+        }
+        let message = if f.root.errors.get_view(0) is .Some(e) { e.message.clone() } else { "" }
+        let status = if f.root.state == "fail" { "failed" } else { "passed" }
+        files.push("{\"assertionResults\":[${std.text.join(rows, ",")}],\"startTime\":${js_number(first)},\"endTime\":${js_number(last)},\"status\":\"$status\",\"message\":${quoted(message)},\"name\":${quoted(f.path)}}")
+    }
+    let good = (!o.files.is_empty() || passes_empty) && failed == 0 && t.failed == 0
+    let s = o.snapshots
+    let snapshot = "{\"added\":${s.added},\"failure\":${s.unmatched > 0},\"filesAdded\":0,\"filesRemoved\":${s.removed_files},\"filesRemovedList\":[],\"filesUnmatched\":0,\"filesUpdated\":0,\"matched\":${s.matched},\"total\":${s.added + s.matched + s.unmatched + s.updated},\"unchecked\":${s.unchecked},\"uncheckedKeysByFile\":[],\"unmatched\":${s.unmatched},\"updated\":${s.updated},\"didUpdate\":${s.updated > 0}}"
+    "{\"numTotalTestSuites\":$suites,\"numPassedTestSuites\":${suites - failed - waiting},\"numFailedTestSuites\":$failed,\"numPendingTestSuites\":$waiting,\"numTotalTests\":${t.total},\"numPassedTests\":${t.passed + t.expected},\"numFailedTests\":${t.failed},\"numPendingTests\":${t.skipped},\"numTodoTests\":${t.todo},\"snapshot\":$snapshot,\"startTime\":${o.started_ms},\"success\":$good,\"testResults\":[${std.text.join(files, ",")}]}"
+}
+
+// ---- junit ----
+
+priv fn xml(s: str) -> str {
+    let out: str = ""
+    for c in strip_color(s).chars() {
+        match c {
+            0x26 => out.push("&amp;")
+            0x22 => out.push("&quot;")
+            0x27 => out.push("&apos;")
+            0x3c => out.push("&lt;")
+            0x3e => out.push("&gt;")
+            _ => if c >= 0x20 || c == 0x9 || c == 0xa || c == 0xd { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+struct Flat { name: str, task: Task }
+
+/// Tests under their full names, then suites that failed on their own.
+priv fn flatten(suite: Task, path: str, mut tests: Vec<Flat>, mut suites: Vec<Flat>) {
+    for t in suite.tasks {
+        let name = if path.is_empty() { t.name.clone() } else { "$path > ${t.name}" }
+        if t.kind == "test" {
+            tests.push(Flat { name, task: t.clone() })
+        } else {
+            if !t.errors.is_empty() { suites.push(Flat { name: t.name.clone(), task: t.clone() }) }
+            flatten(t, name, mut tests, mut suites)
+        }
+    }
+}
+
+priv fn seconds(ms: Option<f64>) -> str { js_number((ms ?? 0.0) / 1000.0) }
+
+priv fn log_section(f: FileReport, name: str, stream: str) -> str {
+    let text: str = ""
+    for log in f.logs {
+        if log.stream == stream && log.task == name { text.push("${xml(log.text)}\n") }
+    }
+    let tag = if stream == "stderr" { "system-err" } else { "system-out" }
+    if text.is_empty() { "" } else { "            <$tag>\n$text            </$tag>\n" }
+}
+
+priv fn junit_report(o: Outcome, w: ErrorPrinter, host: str, stamp: str) -> str needs { std.sys.Fs } {
+    let plain = ErrorPrinter { sources: Sources { root: w.sources.root.clone(), runtime: w.sources.runtime.clone(), rewrites: w.sources.rewrites.clone(), before: w.sources.before.clone() }, paint: Paint { on: false }, width: w.width }
+    let body: str = ""
+    let total: u64 = o.strays.len()
+    let failures: u64 = 0
+    let time = 0.0
+    for f in o.files {
+        let cases: Vec<Flat> = []
+        let broken: Vec<Flat> = []
+        flatten(f.root, "", mut cases, mut broken)
+        for b in broken { cases.push(Flat { name: b.name.clone(), task: b.task.clone() }) }
+        if !f.root.errors.is_empty() { cases.push(Flat { name: f.name.clone(), task: Task { kind: "test", name: f.name.clone(), state: "fail", errors: f.root.errors.clone() } }) }
+        let bad: u64 = 0
+        let skipped: u64 = 0
+        let rows: str = ""
+        for case in cases {
+            let t = case.task
+            rows.push("        <testcase classname=\"${xml(f.name)}\" name=\"${xml(case.name)}\" time=\"${seconds(t.duration)}\">\n")
+            rows.push(log_section(f, case.name, "stdout"))
+            rows.push(log_section(f, case.name, "stderr"))
+            if t.mode == "skip" || t.mode == "todo" {
+                skipped += 1
+                rows.push("            <skipped/>\n")
+            }
+            if !t.annotations.is_empty() {
+                rows.push("            <properties>\n")
+                for note in t.annotations { rows.push("                <property name=\"${xml(note.kind)}\" value=\"${xml(note.message)}\">\n                </property>\n") }
+                rows.push("            </properties>\n")
+            }
+            if t.state == "fail" {
+                bad += 1
+                for e in t.errors {
+                    rows.push("            <failure message=\"${xml(e.message)}\"${if e.name == "Unknown Error" { "" } else { " type=\"${xml(e.name)}\"" }}>\n${xml(plain.render_brief(e).trim())}\n            </failure>\n")
+                }
+            }
+            rows.push("        </testcase>\n")
+        }
+        total += cases.len()
+        failures += bad
+        time += f.root.duration ?? 0.0
+        body.push("    <testsuite name=\"${xml(f.name)}\" timestamp=\"$stamp\" hostname=\"${xml(host)}\" tests=\"${cases.len()}\" failures=\"$bad\" errors=\"0\" skipped=\"$skipped\" time=\"${seconds(f.root.duration)}\">\n$rows    </testsuite>\n")
+    }
+    if !o.strays.is_empty() {
+        let n = o.strays.len()
+        body.push("    <testsuite name=\"vitest unhandled errors\" timestamp=\"$stamp\" hostname=\"${xml(host)}\" tests=\"$n\" failures=\"0\" errors=\"$n\" skipped=\"0\" time=\"0\">\n")
+        for s in o.strays {
+            body.push("        <testcase classname=\"vitest unhandled errors\" name=\"${xml("${s.kind}: ${s.error.message}")}\" time=\"0\">\n            <error message=\"${xml(s.error.message)}\" type=\"${xml(s.error.name)}\">\n${xml(plain.render_brief(s.error).trim())}\n            </error>\n        </testcase>\n")
+        }
+        body.push("    </testsuite>\n")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<testsuites name=\"vitest tests\" tests=\"$total\" failures=\"$failures\" errors=\"${o.strays.len()}\" time=\"${seconds(.Some(time))}\">\n$body</testsuites>\n"
+}
+
+// ---- tap ----
+
+priv fn tap_name(s: str) -> str { s.replace("\\", "\\\\").replace("#", "\\#").replace("\n", " ") }
+
+priv fn yaml_text(s: str) -> str { "\"${s.replace("\"", "\\\"")}\"" }
+
+/// A compared string without the quotes it is shown in elsewhere.
+priv fn bare_text(d: Difference, text: str) -> str { if d.kind == "label" { cut(text, 1, text.len() - 1) } else { text.clone() } }
+
+priv fn tap_rows(tasks: Vec<Task>, depth: u64, w: ErrorPrinter, mut out: str) {
+    let pad = std.text.repeat("    ", depth)
+    out.push("${pad}1..${tasks.len()}\n")
+    for i in 0..tasks.len() {
+        let t = tasks[i]
+        let good = t.state == "pass" || t.mode == "skip" || t.mode == "todo"
+        let word = if good { "ok" } else { "not ok" }
+        let tail = if t.mode == "skip" { " # SKIP" } else if t.mode == "todo" { " # TODO" } else if t.duration is .Some(ms) { " # time=${fixed(ms, 2)}ms" } else { "" }
+        let nested = t.kind == "suite" && !t.tasks.is_empty()
+        out.push("$pad$word ${i + 1} - ${tap_name(t.name)}$tail${if nested { " {" } else { "" }}\n")
+        if nested {
+            tap_rows(t.tasks, depth + 1, w, mut out)
+            out.push("$pad}\n")
+            continue
+        }
+        for note in t.annotations { out.push("$pad    # ${note.kind}: ${note.message}\n") }
+        if t.state == "fail" && !t.errors.is_empty() {
+            for e in t.errors {
+                out.push("$pad    ---\n$pad    error:\n$pad        name: ${yaml_text(e.name)}\n$pad        message: ${yaml_text(e.message)}\n")
+                if w.sources.frames(e.stack).get_view(0) is .Some(f) { out.push("$pad    at: ${yaml_text("${f.file}:${f.line}:${f.col}")}\n") }
+                if e.diff is .Some(d) { out.push("$pad    actual: ${yaml_text(bare_text(d, d.actual))}\n$pad    expected: ${yaml_text(bare_text(d, d.expected))}\n") }
+            }
+            out.push("$pad    ...\n")
+        }
+    }
+}
+
+priv fn tap_report(o: Outcome, w: ErrorPrinter, flat: bool) -> str {
+    let tasks: Vec<Task> = []
+    for f in o.files {
+        if flat && !f.root.tasks.is_empty() {
+            let cases: Vec<Flat> = []
+            let broken: Vec<Flat> = []
+            flatten(f.root, f.name, mut cases, mut broken)
+            for case in cases {
+                let t = case.task.clone()
+                t.name = case.name.clone()
+                tasks.push(t)
+            }
+        } else {
+            let t = f.root.clone()
+            t.name = f.name.clone()
+            tasks.push(t)
+        }
+    }
+    let out: str = "TAP version 13\n"
+    tap_rows(tasks, 0, w, mut out)
+    out
+}
+
+// ---- github ----
+
+priv fn github_text(s: str) -> str { strip_color(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+priv fn github_field(s: str) -> str { github_text(s).replace(":", "%3A").replace(",", "%2C") }
+
+priv fn github_rows(t: Task, path: str, w: ErrorPrinter, mut out: str) needs { std.sys.Fs } {
+    if t.state == "fail" {
+        for e in t.errors {
+            let frames = w.sources.frames(e.stack)
+            if nearest(frames) is .Some(i) {
+                let f = frames[i]
+                out.push("\n::error file=${github_field(f.file)},title=${github_field(path)},line=${f.line},column=${f.col}::${github_text(w.render_brief(e))}\n")
+            }
+        }
+    }
+    for child in t.tasks { github_rows(child, "$path > ${child.name}", w, mut out) }
+}
+
+/// What tests noted with `annotate()`.
+priv fn github_notes(t: Task, w: ErrorPrinter, mut out: str) {
+    for note in t.annotations {
+        if w.sources.frames(note.frame).get_view(0) is .Some(f) {
+            let known = note.kind == "notice" || note.kind == "error" || note.kind == "warning"
+            let title = if known { "" } else { ",title=${github_field(note.kind)}" }
+            out.push("\n::${if known { note.kind.clone() } else { "notice" }} file=${github_field(f.file)},line=${f.line},column=${f.col}$title::${github_text(note.message)}\n")
+        }
+    }
+    for child in t.tasks { github_notes(child, w, mut out) }
+}
+
+priv fn github_report(o: Outcome, w: ErrorPrinter) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    for f in o.files { github_notes(f.root, w, mut out) }
+    for f in o.files { github_rows(f.root, f.name, w, mut out) }
+    out
+}

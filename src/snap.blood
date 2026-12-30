@@ -1,0 +1,159 @@
+/// `.snap` files and inline snapshots: reading, sorting, escaping and writing them back.
+namespace bvitest
+
+const SNAP_HEADER: str = "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html"
+
+/// The entries of one snapshot file, in file order.
+@derive(std.Json)
+pub struct SnapFile { keys: Vec<str>, values: Vec<str> }
+
+/// A snapshot to write into a test file, at the call that asked for it.
+pub struct InlineEdit { at: u64, matcher: str, snapshot: str }
+
+pub fn snap_path(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    let name = std.path.file_name(path) ?? path.clone()
+    "$dir/__snapshots__/$name.snap"
+}
+
+/// Reads the ``exports[`key`] = `value`;`` entries of a snapshot file.
+pub fn parse_snap(text: str) -> SnapFile {
+    let file = SnapFile { keys: [], values: [] }
+    let at: u64 = 0
+    while (try text.find_from("exports[`", at)) is .Ok(found) {
+        let key_end = template_end(text, found + 8)
+        let open = text.find_from("`", key_end) ?? text.len()
+        if open >= text.len() { break }
+        let end = template_end(text, open)
+        file.keys.push(unescape(text, found + 9, key_end - 1))
+        file.values.push(unescape(text, open + 1, end - 1))
+        at = end
+    }
+    file
+}
+
+priv fn unescape(s: str, from: u64, to: u64) -> str {
+    let out: str = ""
+    let kept = from
+    let i = from
+    while i < to {
+        if s.byte(i) == '\\' && i + 1 < to {
+            out.push(s[kept..i])
+            let c = s.byte(i + 1)
+            if c == 'r' { out.push("\r") } else if c == 'n' { out.push("\n") } else { out.push(s[(i + 1)..(i + 2)]) }
+            i += 2
+            kept = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[kept..to])
+    out
+}
+
+/// Escapes text for a template literal.
+pub fn backtick(s: str) -> str {
+    let body = s.replace("\\", "\\\\").replace("`", "\\`").replace("$${", "\\$${").replace("\r", "\\r")
+    "`$body`"
+}
+
+pub fn format_snap(file: SnapFile) -> str {
+    let order: Vec<u64> = [i for i in 0..file.keys.len()]
+    order.sort_by { a, b => natural_order(file.keys[a], file.keys[b]) }
+    let out: str = SNAP_HEADER
+    out.push("\n")
+    for i in order {
+        out.push("\nexports[${backtick(file.keys[i])}] = ${backtick(file.values[i])};\n")
+    }
+    out
+}
+
+/// The order vitest keeps snapshots in: numbers inside names compare as numbers.
+pub fn natural_order(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if x > '0' && x <= '9' && y > '0' && y <= '9' {
+            let a_end = digits_end(a, i)
+            let b_end = digits_end(b, j)
+            let by_length = (a_end - i).cmp(b_end - j)
+            if !(by_length is .Equal) { return by_length }
+            for k in 0..(a_end - i) {
+                let by_digit = a.byte(i + k).cmp(b.byte(j + k))
+                if !(by_digit is .Equal) { return by_digit }
+            }
+            i = a_end
+            j = b_end
+            continue
+        }
+        if x != y { return natural_weight(x).cmp(natural_weight(y)) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+priv fn digits_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+/// `-` sorts just before the digits, and digits after other punctuation below them.
+priv fn natural_weight(c: u8) -> u64 {
+    let n = c.to_u64()
+    if n < 45 || n > 127 { n } else if n < 46 { 65 } else if n < 48 { n - 1 } else if n < 58 { n + 18 } else if n < 65 { n - 11 } else if n < 91 { n + 11 } else if n < 97 { n - 37 } else if n < 123 { n + 5 } else { n - 63 }
+}
+
+/// Writes inline snapshots into `source`, last call first so earlier offsets stay right.
+pub fn write_inline(source: str, edits: Vec<InlineEdit>) -> str {
+    let order: Vec<u64> = [i for i in 0..edits.len()]
+    order.sort_by { a, b => edits[b].at.cmp(edits[a].at) }
+    let out = source.clone()
+    for i in order {
+        let e = edits[i]
+        if inline_range(out, e.at, e.matcher) is .Some(place) {
+            let text = "${place.lead}${inline_literal(out, e.at, e.snapshot)}"
+            out = "${out[0..place.start]}$text${out[place.end..out.len()]}"
+        }
+    }
+    out
+}
+
+struct Place { start: u64, end: u64, lead: str }
+
+/// The argument to replace, or the spot to insert one.
+priv fn inline_range(source: str, at: u64, matcher: str) -> Option<Place> {
+    let call = source.find_from(matcher, at) ?? source.len()
+    let open = skip_blank(source, call + matcher.len())
+    if open >= source.len() || source.byte(open) != '(' { return .None }
+    let rest = cut(source, open, source.len())
+    let tokens = tokenize(rest)
+    let close = closing(rest, tokens, 0)
+    if close <= 1 { return .Some(Place { start: open + 1, end: open + 1, lead: "" }) }
+    if tokens[1].kind == .Text || tokens[1].kind == .Template {
+        return .Some(Place { start: open + tokens[1].start, end: open + tokens[1].end, lead: "" })
+    }
+    let last = closing(rest, tokens, 1)
+    .Some(Place { start: open + tokens[last].end, end: open + tokens[close].start, lead: ", " })
+}
+
+/// A snapshot as a template literal, indented to sit under the line that holds it.
+priv fn inline_literal(source: str, at: u64, snapshot: str) -> str {
+    let start = at
+    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while end < source.len() && (source.byte(end) == ' ' || source.byte(end) == '\t') { end += 1 }
+    let indent = cut(source, start, end)
+    let deeper = if indent.contains("\t") { "$indent\t" } else { "$indent  " }
+    let body = snapshot.trim().replace("\\", "\\\\").replace("`", "\\`").replace("$${", "\\$${")
+    if !body.contains("\n") { return "`$body`" }
+    let out: str = "`\n"
+    for line in body.split("\n") {
+        if !line.is_empty() { out.push("$deeper$line") }
+        out.push("\n")
+    }
+    "$out$indent`"
+}

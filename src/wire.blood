@@ -1,0 +1,219 @@
+/// The messages the host and its Node workers exchange, one JSON object per line.
+namespace bvitest
+
+/// Starts every line a worker means for the host, so test output can share its stdout. The run's
+/// token follows it, so a test that prints the mark is not mistaken for the worker.
+pub const MARK: u8 = 0x1e
+
+/// Where the message in `line[..end]` starts, before its mark, or `end` when there is none.
+pub fn find_message(line: [u8], end: u64, token: str) -> u64 {
+    let at = std.bytes.find_byte(line, 0, end, MARK)
+    while at < end {
+        let i: u64 = 0
+        while i < token.len() && at + 1 + i < end && line[at + 1 + i] == token.byte(i) { i += 1 }
+        if i == token.len() { return at }
+        at = std.bytes.find_byte(line, at + 1, end, MARK)
+    }
+    end
+}
+
+// ---- host to worker ----
+
+@derive(std.Json)
+pub struct Pair { key: str, value: str }
+
+@derive(std.Json)
+pub struct Alias {
+    find: str
+    @std.Json(omit_empty)
+    regex: Option<str> = .None
+    replacement: str
+}
+
+/// The settings a worker needs.
+@derive(std.Json)
+pub struct WorkerConfig {
+    root: str = ""
+    testTimeout: u64 = 5000
+    hookTimeout: u64 = 10000
+    retry: u64 = 0
+    globals: bool = false
+    environment: str = "node"
+    clearMocks: bool = true
+    mockReset: bool = false
+    restoreMocks: bool = false
+    unstubEnvs: bool = false
+    unstubGlobals: bool = false
+    passWithNoTests: bool = false
+    allowOnly: bool = true
+    includeTaskLocation: bool = false
+    maxConcurrency: u64 = 5
+    bail: u64 = 0
+    update: str = "new"
+    shuffleTests: bool = false
+    seed: u64 = 0
+    workers: u64 = 1
+    testNamePattern: str = ""
+    env: Vec<Pair> = []
+    alias: Vec<Alias> = []
+    extra: str = "{}"
+}
+
+@derive(std.Json)
+pub struct ConfigMessage { t: str = "config", token: str, archives: Shelf, config: WorkerConfig }
+
+@derive(std.Json)
+pub struct Setup {
+    path: str
+    @std.Json(omit_empty)
+    source: Option<str> = .None
+}
+
+/// One file to run. `source` replaces the file's text when its mocks were hoisted.
+@derive(std.Json)
+pub struct RunMessage {
+    t: str = "run"
+    file: str
+    @std.Json(omit_empty)
+    source: Option<str> = .None
+    setup: Vec<Setup> = []
+    lines: Vec<u64> = []
+    @std.Json(omit_empty)
+    snapshot: Option<SnapFile> = .None
+    failed: u64 = 0
+    list: bool = false
+}
+
+// ---- worker to host ----
+
+/// An error, with values already printed. `cause` holds at most one.
+@derive(std.Json)
+pub struct Failure {
+    name: str = ""
+    message: str = ""
+    stack: str = ""
+    diff: Option<Difference> = .None
+    attempt: str = ""
+    cause: Vec<Failure> = []
+}
+
+@derive(std.Json)
+pub struct Note { message: str, kind: str = "notice", frame: str = "" }
+
+/// A suite or a test with its result. A file's root is a suite with no name.
+@derive(std.Json)
+pub struct Task {
+    id: str = ""
+    kind: str
+    name: str
+    mode: str = "run"
+    state: str = ""
+    duration: Option<f64> = .None
+    start: Option<f64> = .None
+    errors: Vec<Failure> = []
+    frame: str = ""
+    retry: u64 = 0
+    repeat: u64 = 0
+    fails: bool = false
+    note: Option<str> = .None
+    tags: Vec<str> = []
+    meta: str = "{}"
+    annotations: Vec<Note> = []
+    tasks: Vec<Task> = []
+}
+
+/// A test that just finished, for reporters that print as they go.
+@derive(std.Json)
+pub struct TestDone {
+    id: str
+    path: str
+    name: str
+    mode: str
+    state: str
+    duration: Option<f64> = .None
+    retry: u64 = 0
+    repeat: u64 = 0
+    fails: bool = false
+    note: Option<str> = .None
+    errors: Vec<Failure> = []
+    frame: str = ""
+}
+
+@derive(std.Json)
+pub struct LogLine { stream: str, task: str = "", text: str }
+
+@derive(std.Json)
+pub struct Stray { kind: str, file: str = "", error: Failure, test_name: str = "" }
+
+@derive(Copy, std.Json)
+pub struct Timing { prepare: f64 = 0.0, environment: f64 = 0.0, setup: f64 = 0.0, collect: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct InlineWrite { stack: str, snapshot: str, matcher: str }
+
+@derive(std.Json)
+pub struct SnapResult {
+    added: u64
+    matched: u64
+    unmatched: u64
+    updated: u64
+    unchecked: Vec<str>
+    dirty: bool
+    keys: Vec<str>
+    values: Vec<str>
+    inline: Vec<InlineWrite>
+}
+
+@derive(std.Json)
+pub struct FileDone { root: Task, timing: Timing, snapshot: Option<SnapResult> = .None, files: Vec<str> = [], retire: bool = false }
+
+/// What a config file contributes; anything it leaves out stays `.None`.
+@derive(std.Json)
+pub struct ConfigFile {
+    root: Option<str> = .None
+    dir: Option<str> = .None
+    include: Option<Vec<str>> = .None
+    exclude: Option<Vec<str>> = .None
+    testTimeout: Option<f64> = .None
+    hookTimeout: Option<f64> = .None
+    retry: Option<u64> = .None
+    globals: Option<bool> = .None
+    environment: Option<str> = .None
+    passWithNoTests: Option<bool> = .None
+    allowOnly: Option<bool> = .None
+    clearMocks: Option<bool> = .None
+    mockReset: Option<bool> = .None
+    restoreMocks: Option<bool> = .None
+    unstubEnvs: Option<bool> = .None
+    unstubGlobals: Option<bool> = .None
+    includeTaskLocation: Option<bool> = .None
+    isolate: Option<bool> = .None
+    pool: Option<str> = .None
+    browser: Option<bool> = .None
+    fileParallelism: Option<bool> = .None
+    hideSkippedTests: Option<bool> = .None
+    silent: Option<str> = .None
+    maxWorkers: Option<str> = .None
+    maxConcurrency: Option<u64> = .None
+    bail: Option<u64> = .None
+    slowTestThreshold: Option<f64> = .None
+    shuffleFiles: Option<bool> = .None
+    shuffleTests: Option<bool> = .None
+    seed: Option<u64> = .None
+    testNamePattern: Option<str> = .None
+    setupFiles: Vec<str> = []
+    env: Vec<Pair> = []
+    reporters: Vec<str> = []
+    alias: Vec<Alias> = []
+    ignored: Vec<str> = []
+    outputFile: Vec<Pair> = []
+    extra: str = "{}"
+}
+
+/// The `t` of a worker's message, which says how to read the rest.
+pub fn message_kind(line: [u8]) -> str { std.json.Cursor.new(line).str_or("t", "") ?? "" }
+
+/// Reads one field of a message as `T`.
+pub fn message_field<T: std.Json>(line: [u8], key: str) -> Option<T> {
+    try { .Some(std.json.Cursor.new(line).field(key)?.decode<T>()?) } catch { std.json.Bad { .. } => .None }
+}

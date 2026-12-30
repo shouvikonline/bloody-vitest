@@ -1,0 +1,383 @@
+/// The command line, and how it combines with the config file.
+namespace bvitest
+
+pub const VERSION: str = "0.1.0"
+
+/// A positional argument: part of a file path, and optionally a line in it.
+pub struct Filter { text: str, line: Option<u64> }
+
+@derive(Copy, Eq)
+pub enum Verb { Run, Watch, List }
+
+/// The command line as given.
+pub struct Options {
+    verb: Verb = .Run
+    explicit_run: bool = false
+    help: bool = false
+    version: bool = false
+    config_path: Option<str> = .None
+    filters: Vec<Filter> = []
+    reporters: Vec<str> = []
+    outputs: Vec<Pair> = []
+    exclude: Vec<str> = []
+    shard: Option<(u64, u64)> = .None
+    changed: ConfigFile
+    update: bool = false
+    color: Option<bool> = .None
+}
+
+/// A bad command line, with what to say about it.
+pub struct BadUsage { message: str }
+
+/// Everything a run needs, after the config file and the command line are merged.
+pub struct Settings {
+    verb: Verb
+    root: str
+    dir: str
+    include: GlobSet
+    exclude: GlobSet
+    include_text: str
+    exclude_text: str
+    filters: Vec<Filter>
+    reporters: Vec<str>
+    outputs: Vec<Pair>
+    setup: Vec<str>
+    workers: u64
+    isolate: bool
+    contexts: bool
+    browser: bool
+    shard: Option<(u64, u64)>
+    shuffle: bool
+    slow_ms: f64
+    hide_skipped: bool
+    silent: str
+    worker: WorkerConfig
+}
+
+/// `--test-timeout` and `--testTimeout` name the same option.
+priv fn camel(name: str) -> str {
+    let out: str = ""
+    let raise = false
+    for c in name.chars() {
+        if c == 0x2d {
+            raise = true
+        } else {
+            out.push_scalar(if raise && c >= 0x61 && c <= 0x7a { c - 0x20 } else { c })
+            raise = false
+        }
+    }
+    out
+}
+
+priv fn number(name: str, value: str) -> u64 fails { BadUsage } {
+    std.num.parse_u64(value) ?? fail BadUsage { message: "--$name needs a whole number, not \"$value\"" }
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { changed: ConfigFile {} }
+    let i: u64 = 0
+    if !args.is_empty() {
+        i = 1
+        match args[0] {
+            "run" => o.explicit_run = true
+            "watch" | "dev" => o.verb = .Watch
+            "list" => o.verb = .List
+            _ => i = 0
+        }
+    }
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") || arg == "-" {
+            o.filters.push(read_filter(arg))
+            continue
+        }
+        let long = arg.starts_with("--")
+        let name = if long { cut(arg, 2, arg.len()) } else { short_name(cut(arg, 1, arg.len()))? }
+        let value: Option<str> = .None
+        if (try name.find("=")) is .Ok(at) {
+            value = .Some(cut(name, at + 1, name.len()))
+            name = cut(name, 0, at)
+        }
+        name = camel(name)
+        if name.starts_with("no") && name.len() > 2 && arg.starts_with("--no-") {
+            let first = std.text.ascii_lower_str(cut(name, 2, 3))
+            name = "$first${name[3..name.len()]}"
+            value = .Some("false")
+        }
+        if is_flag(name) {
+            // `--globals false` is allowed, so a flag may take the next word when it is a boolean.
+            if value is .None && i < args.len() && (args[i] == "true" || args[i] == "false") {
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            set_flag(mut o, name, (value ?? "true") != "false")
+            continue
+        }
+        if value is .None {
+            if i >= args.len() { fail BadUsage { message: "$arg needs a value" } }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        set_value(mut o, name, value ?? "")?
+    }
+    o
+}
+
+priv fn short_name(name: str) -> str fails { BadUsage } {
+    match name {
+        "r" => "root"
+        "c" => "config"
+        "u" => "update"
+        "w" => "watch"
+        "t" => "testNamePattern"
+        "h" => "help"
+        "v" => "version"
+        _ => fail BadUsage { message: "unknown option -$name" }
+    }
+}
+
+const FLAGS: [str; 27] = [
+    "update", "watch", "run", "help", "version", "globals", "isolate", "fileParallelism", "passWithNoTests", "allowOnly",
+    "hideSkippedTests", "clearMocks", "mockReset", "restoreMocks", "unstubEnvs", "unstubGlobals", "includeTaskLocation", "color",
+    "sequence.shuffle", "sequence.shuffle.tests", "sequence.shuffle.files", "silent", "coverage", "ui",
+    "browser", "browser.enabled", "browser.headless",
+]
+
+priv fn is_flag(name: str) -> bool {
+    for flag in FLAGS {
+        if flag == name { return true }
+    }
+    false
+}
+
+priv fn set_flag(mut o: Options, name: str, on: bool) {
+    match name {
+        "update" => o.update = on
+        "watch" => o.verb = if on { .Watch } else { .Run }
+        "run" => o.explicit_run = on
+        "help" => o.help = on
+        "version" => o.version = on
+        "color" => o.color = .Some(on)
+        "globals" => o.changed.globals = .Some(on)
+        "isolate" => o.changed.isolate = .Some(on)
+        "fileParallelism" => o.changed.fileParallelism = .Some(on)
+        "passWithNoTests" => o.changed.passWithNoTests = .Some(on)
+        "allowOnly" => o.changed.allowOnly = .Some(on)
+        "hideSkippedTests" => o.changed.hideSkippedTests = .Some(on)
+        "clearMocks" => o.changed.clearMocks = .Some(on)
+        "mockReset" => o.changed.mockReset = .Some(on)
+        "restoreMocks" => o.changed.restoreMocks = .Some(on)
+        "unstubEnvs" => o.changed.unstubEnvs = .Some(on)
+        "unstubGlobals" => o.changed.unstubGlobals = .Some(on)
+        "includeTaskLocation" => o.changed.includeTaskLocation = .Some(on)
+        "silent" => o.changed.silent = .Some(if on { "true" } else { "false" })
+        "sequence.shuffle" => {
+            o.changed.shuffleFiles = .Some(on)
+            o.changed.shuffleTests = .Some(on)
+        }
+        "sequence.shuffle.files" => o.changed.shuffleFiles = .Some(on)
+        "sequence.shuffle.tests" => o.changed.shuffleTests = .Some(on)
+        "browser" | "browser.enabled" => o.changed.browser = .Some(on)
+        // It has no window to show, so it always is.
+        "browser.headless" => {}
+        "coverage" | "ui" => if on { o.changed.ignored.push("--$name") }
+        _ => {}
+    }
+}
+
+priv fn set_value(mut o: Options, name: str, value: str) fails { BadUsage } {
+    match name {
+        "root" => o.changed.root = .Some(value.clone())
+        "dir" => o.changed.dir = .Some(value.clone())
+        "config" => o.config_path = .Some(value.clone())
+        "testNamePattern" => o.changed.testNamePattern = .Some(value.clone())
+        "reporter" | "reporters" => o.reporters.push(value.clone())
+        "outputFile" => o.outputs.push(Pair { key: "", value: value.clone() })
+        "environment" | "env" => o.changed.environment = .Some(value.clone())
+        "exclude" => o.exclude.push(value.clone())
+        "maxWorkers" => o.changed.maxWorkers = .Some(value.clone())
+        "bail" => o.changed.bail = .Some(number(name, value)?)
+        "retry" => o.changed.retry = .Some(number(name, value)?)
+        "maxConcurrency" => o.changed.maxConcurrency = .Some(number(name, value)?)
+        "testTimeout" => o.changed.testTimeout = .Some(number(name, value)?.to_f64())
+        "hookTimeout" => o.changed.hookTimeout = .Some(number(name, value)?.to_f64())
+        "slowTestThreshold" => o.changed.slowTestThreshold = .Some(number(name, value)?.to_f64())
+        "sequence.seed" => o.changed.seed = .Some(number(name, value)?)
+        "pool" => {
+            o.changed.pool = .Some(value.clone())
+            if value.ends_with("hreads") { o.changed.ignored.push("threads in --pool=$value (it uses processes)") }
+        }
+        "shard" => {
+            let parts = value.split("/")
+            if parts.len() != 2 { fail BadUsage { message: "--shard needs <index>/<count>, such as 1/3" } }
+            let index = number(name, parts[0])?
+            let count = number(name, parts[1])?
+            if index == 0 || index > count { fail BadUsage { message: "--shard <index> must be between 1 and <count>" } }
+            o.shard = .Some((index, count))
+        }
+        _ => {
+            if name.starts_with("outputFile.") {
+                o.outputs.push(Pair { key: cut(name, 11, name.len()), value: value.clone() })
+                return
+            }
+            fail BadUsage { message: "unknown option --$name" }
+        }
+    }
+}
+
+/// `math.test.js:12` picks the test at line 12.
+priv fn read_filter(text: str) -> Filter {
+    if (try text.rfind(":")) is .Ok(at) {
+        let tail = cut(text, at + 1, text.len())
+        let line: Option<u64> = try std.num.parse_u64(tail)
+        if !tail.is_empty() && line is .Some(_) { return Filter { text: cut(text, 0, at), line } }
+    }
+    Filter { text: text.clone(), line: .None }
+}
+
+/// Worker count from a number, a percentage of the cores, or the cores less one.
+priv fn worker_count(wanted: Option<str>, cores: u64) -> u64 {
+    let most = std.num.max(cores, 2) - 1
+    let text = wanted ?? return most
+    let count = if text.ends_with("%") { (std.num.parse_u64(text[0..(text.len() - 1)]) ?? 100) * cores / 100 } else { std.num.parse_u64(text) ?? most }
+    std.num.max(count, 1)
+}
+
+/// `path` as an absolute path, read from `base`.
+pub fn absolute(base: str, path: str) -> str {
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(base, path) })
+}
+
+/// What the surroundings decide: defaults change in CI, for coding agents, and on GitHub's runners.
+@derive(Copy)
+pub struct Host { ci: bool = false, agent: bool = false, github: bool = false, terminal: bool = false, now_ms: u64 = 0 }
+
+/// Applies the command line over the config file over the defaults.
+pub fn settle(o: Options, file: ConfigFile, cwd: str, config_dir: str, cores: u64, host: Host) -> Settings fails { BadGlob, BadUsage } {
+    let c = o.changed
+    let root = if c.root is .Some(r) { absolute(cwd, r) } else if file.root is .Some(r) { absolute(config_dir, r) } else { config_dir.clone() }
+    let include = file.include ?? ["**/*.{test,spec}.?(c|m)[jt]s?(x)"]
+    let exclude = file.exclude ?? ["**/node_modules/**", "**/.git/**"]
+    for extra in o.exclude { exclude.push(extra.clone()) }
+    let w = WorkerConfig { root: root.clone() }
+    // Pages wait for things to appear, so tests in a browser get more time.
+    let browser = c.browser ?? file.browser ?? false
+    w.testTimeout = millis(c.testTimeout ?? file.testTimeout ?? if browser { 15000.0 } else { 5000.0 })
+    w.hookTimeout = millis(c.hookTimeout ?? file.hookTimeout ?? if browser { 30000.0 } else { 10000.0 })
+    w.retry = c.retry ?? file.retry ?? 0
+    w.globals = c.globals ?? file.globals ?? false
+    w.environment = c.environment.clone() ?? file.environment.clone() ?? "node"
+    w.clearMocks = c.clearMocks ?? file.clearMocks ?? true
+    w.mockReset = c.mockReset ?? file.mockReset ?? false
+    w.restoreMocks = c.restoreMocks ?? file.restoreMocks ?? false
+    w.unstubEnvs = c.unstubEnvs ?? file.unstubEnvs ?? false
+    w.unstubGlobals = c.unstubGlobals ?? file.unstubGlobals ?? false
+    w.passWithNoTests = c.passWithNoTests ?? file.passWithNoTests ?? false
+    w.allowOnly = c.allowOnly ?? file.allowOnly ?? !host.ci
+    w.maxConcurrency = std.num.max(c.maxConcurrency ?? file.maxConcurrency ?? 5, 1)
+    w.bail = c.bail ?? file.bail ?? 0
+    w.testNamePattern = c.testNamePattern.clone() ?? file.testNamePattern.clone() ?? ""
+    w.update = if o.update { "all" } else if host.ci { "none" } else { "new" }
+    w.env = file.env.clone()
+    w.alias = file.alias.clone()
+    w.extra = file.extra.clone()
+    w.shuffleTests = c.shuffleTests ?? file.shuffleTests ?? false
+    w.seed = c.seed ?? file.seed ?? host.now_ms
+    let by_line = false
+    for f in o.filters {
+        if f.line is .Some(_) { by_line = true }
+    }
+    w.includeTaskLocation = by_line || (c.includeTaskLocation ?? file.includeTaskLocation ?? false)
+    let reporters = if o.reporters.is_empty() { file.reporters.clone() } else { o.reporters.clone() }
+    if reporters.is_empty() {
+        reporters.push(if host.agent { "minimal" } else { "default" })
+        if host.github { reporters.push("github-actions") }
+    }
+    for name in reporters {
+        if !is_reporter(name) { fail BadUsage { message: "unknown reporter \"$name\"; choose from ${std.text.join(reporter_names(), ", ")}" } }
+    }
+    let quiet = if reporters.contains("minimal") || reporters.contains("agent") { "passed-only" } else { "false" }
+    let outputs = file.outputFile.clone()
+    for given in o.outputs { outputs.push(given.clone()) }
+    let pool = c.pool.clone() ?? file.pool.clone() ?? "forks"
+    if pool != "forks" && pool != "threads" && pool != "vmForks" && pool != "vmThreads" { fail BadUsage { message: "unknown pool \"$pool\"; choose forks or vmForks" } }
+    let parallel = c.fileParallelism ?? file.fileParallelism ?? true
+    let workers = if parallel { worker_count(if c.maxWorkers is .Some(_) { c.maxWorkers.clone() } else { file.maxWorkers.clone() }, cores) } else { 1 }
+    w.workers = workers
+    let setup: Vec<str> = [absolute(root, path) for path in file.setupFiles]
+    let dir = c.dir.clone() ?? file.dir.clone() ?? "."
+    Settings {
+        verb: if o.verb == .Run && !o.explicit_run && host.terminal && !host.ci && !host.agent { .Watch } else { o.verb }
+        dir: absolute(root, dir)
+        root: root.clone()
+        include: GlobSet.compile(include)?
+        exclude: GlobSet.compile(exclude)?
+        include_text: std.text.join(include, ", ")
+        exclude_text: std.text.join(exclude, ", ")
+        filters: o.filters.clone()
+        reporters
+        outputs
+        setup
+        contexts: pool.starts_with("vm")
+        browser
+        workers
+        isolate: c.isolate ?? file.isolate ?? true
+        shard: o.shard
+        shuffle: c.shuffleFiles ?? file.shuffleFiles ?? false
+        slow_ms: c.slowTestThreshold ?? file.slowTestThreshold ?? 300.0
+        hide_skipped: c.hideSkippedTests ?? file.hideSkippedTests ?? false
+        silent: c.silent.clone() ?? file.silent.clone() ?? quiet
+        worker: w
+    }
+}
+
+/// A timeout as whole milliseconds; zero and `Infinity` both mean none.
+priv fn millis(ms: f64) -> u64 { if ms > 0.0 { ms.to_u64() } else { 0 } }
+
+/// Where a reporter should write, when not to stdout. A config names stdout as `-`.
+pub fn Settings.output_for(s: Settings, reporter: str) -> Option<str> {
+    let found = default_output(reporter)
+    for pair in s.outputs {
+        if pair.key == reporter || pair.key.is_empty() { found = .Some(pair.value.clone()) }
+    }
+    let path = found ?? return .None
+    if path == "-" { .None } else { .Some(absolute(s.root, path)) }
+}
+
+pub const HELP: str = r"Bloody Vitest: runs vitest test files
+
+usage: bloody-vitest [run | watch | list] [filters...] [options]
+
+Without a command it watches in a terminal, and runs once elsewhere.
+
+A filter is part of a file path; add :LINE to run the test at that line.
+
+  -t, --testNamePattern RE   run tests whose full name matches
+  -u, --update               write changed snapshots and drop unused ones
+  -w, --watch                run again when a file changes
+  -r, --root DIR             project root
+  -c, --config FILE          config file (default: vitest.config.*, vite.config.*)
+      --dir DIR              look for tests under DIR
+      --reporter NAME        default, minimal, verbose, tree, dot, json, junit, tap, tap-flat, github-actions
+      --outputFile FILE      where json, junit or tap output goes (--outputFile.json=FILE for one, - for stdout)
+      --exclude GLOB         also skip files matching GLOB
+      --globals              define test, expect and the rest globally
+      --environment NAME     node, jsdom or happy-dom
+      --browser              run tests in a real page, in Blood Browser
+      --maxWorkers N         worker processes, as a number or a percentage
+      --pool NAME            forks: a process per file (default); vmForks: reuse processes, with a
+                             fresh context per file, which is faster and a little less isolated
+      --no-isolate           reuse each worker process for several files
+      --no-file-parallelism  run one file at a time
+      --shard I/N            run the I-th of N parts of the suite
+      --bail N               stop after N failed tests
+      --retry N              run a failed test again up to N times
+      --testTimeout MS       per test (default 5000, or 15000 in a browser)
+      --hookTimeout MS       per hook (default 10000, or 30000 in a browser)
+      --sequence.shuffle     random order, repeatable with --sequence.seed N
+      --passWithNoTests      succeed when nothing matches
+      --hideSkippedTests     leave skipped tests out of the report
+      --silent               hide console output from tests
+      --no-color             plain output
+"

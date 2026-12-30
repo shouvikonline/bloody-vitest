@@ -1,0 +1,19 @@
+namespace bvitest
+
+test "an archive is ready until a file in it changes" {
+    provide { std.sys.Host } {
+        let cache = "/tmp/bvitest-archives-${std.sys.Process.pid()}/"
+        let dir = check_archives(cache, "/r", 0).dir
+        std.sys.Fs.make_dir_all(dir)?
+        let source = "${cache}a.js"
+        std.sys.Fs.write_atomic(source, "one")?
+        let st = std.sys.Fs.stat(source)?
+        std.sys.Fs.write_atomic("$dir/abc.files", "${st.len} ${st.modified.ns} $source\n")?
+        std.sys.Fs.write_atomic("$dir/abc.src", "one")?
+        assert check_archives(cache, "/r", 0).ready == ["abc"]
+        std.sys.Fs.write_atomic(source, "other")?
+        assert check_archives(cache, "/r", 0).ready.is_empty()
+        assert !(std.sys.Fs.exists("$dir/abc.src") ?? true)
+        std.sys.Fs.remove_tree(cache)?
+    }
+}

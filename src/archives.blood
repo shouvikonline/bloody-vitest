@@ -1,0 +1,47 @@
+/// The archives workers keep of the packages they load (see `runtime/packages.mjs`). A worker trusts
+/// what it is told is ready, so whether the packages changed is checked here, once per run.
+namespace bvitest
+
+/// Where a project's archives are, and which of them still match the installed files. One written
+/// after `since` was made during this run.
+@derive(std.Json)
+pub struct Shelf { dir: str, ready: Vec<str> = [], since: i64 = 0 }
+
+pub fn check_archives(cache: str, root: str, since: i64) -> Shelf needs { std.sys.Fs } {
+    let h = std.crypto.Sha1.new()
+    h.update(root)
+    let dir = "${cache}archives/${std.text.to_hex(h.finish().to_vec())}"
+    let shelf = Shelf { dir: dir.clone(), since }
+    let entries = std.sys.Fs.list(dir) ?? return shelf
+    // The folder's time says when the project last used it, for `tidy`.
+    let _ = try std.sys.Fs.set_times(dir, .Now, .Now)
+    for entry in entries {
+        let name = entry.name.strip_suffix(".files") ?? continue
+        if is_current("$dir/${entry.name}") { shelf.ready.push(name) } else { remove_archive(dir, name, entries) }
+    }
+    shelf
+}
+
+/// Each line names a file with the size and time it had when it was archived, or `-` for a file that
+/// was not there.
+priv fn is_current(list: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(list) ?? return false
+    for line in text.trim_end().split("\n") {
+        let first = line.find(" ") ?? return false
+        let second = line.find_from(" ", first + 1) ?? return false
+        let path = cut(line, second + 1, line.len())
+        if line.starts_with("- ") {
+            if std.sys.Fs.exists(path) ?? false { return false }
+            continue
+        }
+        let now = std.sys.Fs.stat(path) ?? return false
+        if cut(line, 0, first) != "${now.len}" || cut(line, first + 1, second) != "${now.modified.ns}" { return false }
+    }
+    true
+}
+
+priv fn remove_archive(dir: str, name: str, entries: Vec<std.sys.DirEntry>) needs { std.sys.Fs } {
+    for entry in entries {
+        if entry.name.starts_with(name) { let _ = try std.sys.Fs.remove("$dir/${entry.name}") }
+    }
+}

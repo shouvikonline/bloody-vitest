@@ -1,0 +1,23 @@
+namespace bvitest
+
+test "a worker's result decodes, nested suites and causes included" {
+    let line = "{\"t\":\"file\",\"root\":{\"kind\":\"suite\",\"name\":\"\",\"mode\":\"run\",\"state\":\"fail\",\"errors\":[],\"tasks\":[{\"id\":\"1\",\"kind\":\"test\",\"name\":\"x\",\"mode\":\"run\",\"state\":\"fail\",\"duration\":1.25,\"start\":1700000000000,\"errors\":[{\"name\":\"Error\",\"message\":\"m\",\"stack\":\"s\",\"cause\":[{\"name\":\"C\",\"message\":\"c\",\"stack\":\"\"}]}],\"tasks\":[]}]},\"timing\":{\"prepare\":1,\"environment\":0,\"setup\":0,\"collect\":2.5},\"snapshot\":null,\"files\":[\"/a.js\"]}"
+    assert message_kind(line) == "file"
+    let done = std.json.decode<FileDone>(line)?
+    assert done.root.tasks[0].errors[0].cause[0].message == "c"
+    assert done.root.tasks[0].duration is .Some(_)
+    assert done.snapshot is .None
+}
+
+test "a run message leaves out what it does not have" {
+    let text = std.json.encode(RunMessage { file: "/a.js" })
+    assert !text.contains("source") && !text.contains("snapshot")
+    assert text.contains("\"list\":false")
+}
+
+test "only a mark with the token starts a message" {
+    let line = "text\u{1e}{}\u{1e}abc{}"
+    assert find_message(line, line.len(), "abc") == 7
+    assert find_message(line, 7, "abc") == 7
+    assert find_message(line, line.len(), "abd") == line.len()
+}

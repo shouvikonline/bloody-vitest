@@ -1,0 +1,107 @@
+/// Finding test files, and deciding which run and in what order.
+namespace bvitest
+
+/// Every file under `dir` the include globs accept and the exclude globs do not, in name order.
+pub fn find_files(s: Settings) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let pending: Vec<str> = [s.dir.clone()]
+    while (try pending.pop()).ok() is .Some(dir) {
+        let entries = std.sys.Fs.list(dir) ?? []
+        for entry in entries {
+            let path = "$dir/${entry.name}"
+            let name = relative_to(s.root, path)
+            if entry.kind is .Dir {
+                if !s.exclude.covers(name) { pending.push(path) }
+                continue
+            }
+            if !s.include.matches(name) || s.exclude.matches(name) { continue }
+            if entry.kind is .Symlink {
+                let target: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+                let real = if target is .Some(st) { st.kind is .File } else { false }
+                if !real { continue }
+            }
+            out.push(path)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Keeps files a filter names, with the lines it asked for.
+pub fn choose(files: Vec<str>, s: Settings) -> Vec<Spec> {
+    let out: Vec<Spec> = []
+    for path in files {
+        let lines: Vec<u64> = []
+        let keep = s.filters.is_empty()
+        let whole = false
+        for f in s.filters {
+            let text = f.text.strip_prefix("./") ?? f.text.clone()
+            if !path.contains(text) && !relative_to(s.root, path).contains(text) { continue }
+            keep = true
+            if f.line is .Some(n) { lines.push(n) } else { whole = true }
+        }
+        if whole { lines = [] }
+        if keep { out.push(Spec { path: path.clone(), lines }) }
+    }
+    out
+}
+
+/// The part of the files this shard runs: ordered by the hash of their path, cut evenly.
+pub fn take_shard(files: Vec<Spec>, root: str, index: u64, count: u64) -> Vec<Spec> {
+    let keyed: Vec<(str, u64)> = []
+    for i in 0..files.len() {
+        let h = std.crypto.Sha1.new()
+        h.update(files[i].path[root.len()..files[i].path.len()])
+        keyed.push((std.text.to_hex(h.finish().to_vec()), i))
+    }
+    keyed.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let base = files.len() / count
+    let extra = files.len() % count
+    let from = base * (index - 1) + std.num.min(index - 1, extra)
+    let size = base + (if index <= extra { 1 } else { 0 })
+    let out: Vec<Spec> = []
+    for k in from..(from + size) { out.push(files[keyed[k].1].clone()) }
+    out
+}
+
+/// How a file did last time.
+@derive(std.Json)
+pub struct Past { path: str, ms: f64, failed: bool }
+
+/// Orders files so the slow and the broken start first: failures, then files never seen (largest
+/// first), then the rest by how long they took.
+pub fn schedule(files: Vec<Spec>, past: Vec<Past>) -> Vec<Spec> needs { std.sys.Fs } {
+    let known: Map<str, u64> = []
+    for i in 0..past.len() { known.insert(past[i].path.clone(), i) }
+    let ranked: Vec<(u64, f64, u64)> = []
+    for i in 0..files.len() {
+        if known.get_view(files[i].path) is .Some(at) {
+            let p = past[at]
+            ranked.push((if p.failed { 0 } else { 2 }, p.ms, i))
+        } else {
+            let info: Option<std.sys.Stat> = try std.sys.Fs.stat(files[i].path)
+            let size = if info is .Some(st) { st.len.to_f64() } else { 0.0 }
+            ranked.push((1, size, i))
+        }
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.2.cmp(b.2) } }
+    let out: Vec<Spec> = []
+    for r in ranked { out.push(files[r.2].clone()) }
+    out
+}
+
+/// The order vitest gives the same seed.
+pub fn shuffle(files: Vec<Spec>, seed: u64) -> Vec<Spec> {
+    let out = files.clone()
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let at = seed.to_f64()
+    let i = out.len()
+    while i > 0 {
+        let x = std.f64.sin(at) * 10000.0
+        let j = ((x - std.f64.floor(x)) * i.to_f64()).to_u64()
+        i -= 1
+        out.swap(i, j)
+        at += 1.0
+    }
+    out
+}

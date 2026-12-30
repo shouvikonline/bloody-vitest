@@ -1,0 +1,66 @@
+/// Colors for the source shown around a failing line.
+namespace bvitest
+
+const KEYWORDS: [str; 45] = [
+    "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+    "enum", "export", "extends", "false", "finally", "for", "from", "function", "get", "if", "import", "in", "instanceof", "let",
+    "new", "null", "of", "return", "set", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
+    "while", "yield",
+]
+
+/// `source` with color codes. Every line opens and closes its own, so lines can be taken apart.
+pub fn highlight(source: str, p: Paint) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let tokens = tokenize(source)
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        out.push(by_line(cut(source, at, t.start), p, "90"))
+        let text = cut(source, t.start, t.end)
+        at = t.end
+        match t.kind {
+            .Text => out.push(by_line(text, p, "32"))
+            .Template => out.push(template(text, p))
+            .Regex => out.push(by_line(text, p, "36"))
+            .Number => out.push(by_line(text, p, "34"))
+            .Word => out.push(by_line(text, p, word_color(source, tokens, i, text)))
+            _ => out.push(if "()[]{}".contains(text) { text } else { by_line(text, p, "33") })
+        }
+    }
+    out.push(by_line(cut(source, at, source.len()), p, "90"))
+    out
+}
+
+priv fn word_color(source: str, tokens: Vec<Token>, i: u64, text: str) -> str {
+    let is_member = i > 0 && tokens[i - 1].is(source, ".")
+    for word in KEYWORDS {
+        if word == text && !is_member { return "35" }
+    }
+    if text.byte(0) >= 'A' && text.byte(0) <= 'Z' { return "33" }
+    if i + 1 < tokens.len() && tokens[i + 1].is(source, "(") { "34" } else { "" }
+}
+
+/// The text of a template, leaving what it interpolates plain.
+priv fn template(text: str, p: Paint) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while (try text.find_from("$${", at)) is .Ok(open) {
+        out.push(by_line(cut(text, at, open), p, "32"))
+        let end = text.find_from("}", open) ?? text.len() - 1
+        out.push(cut(text, open, end + 1))
+        at = end + 1
+    }
+    out.push(by_line(cut(text, at, text.len()), p, "32"))
+    out
+}
+
+/// Colors each line on its own, leaving the blank around it alone.
+priv fn by_line(text: str, p: Paint, code: str) -> str {
+    if code.is_empty() || !p.on { return text.clone() }
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let body = line.trim()
+        lines.push(if body.is_empty() { line.clone() } else { line.replace(body, "\u{1b}[${code}m$body\u{1b}[39m") })
+    }
+    std.text.join(lines, "\n")
+}

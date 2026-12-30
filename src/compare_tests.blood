@@ -1,0 +1,25 @@
+namespace bvitest
+
+const PLAIN: Paint = Paint { on: false }
+
+test "changed lines are marked and removals come first" {
+    let d = Difference { kind: "text", expected: "one\n2\nthree", actual: "one\ntwo\nthree" }
+    assert render_difference(d, PLAIN) == "- Expected\n+ Received\n\n  one\n- 2\n+ two\n  three"
+}
+
+test "distant lines are cut and the hunk says where it starts" {
+    let same = "a\nb\nc\nd\ne\nf\ng\nh"
+    let d = Difference { kind: "text", expected: "$same\nold", actual: "$same\nnew" }
+    let out = diff_body(d, PLAIN)
+    assert out == "@@ -4,6 +4,6 @@\n  d\n  e\n  f\n  g\n  h\n- old\n+ new"
+}
+
+test "values of different types are shown whole" {
+    let d = Difference { kind: "types", expected: "true", actual: "null" }
+    assert render_difference(d, PLAIN) == "- Expected:\ntrue\n\n+ Received:\nnull"
+}
+
+test "indentation alone is not a change between values" {
+    let d = Difference { kind: "pretty", expected: "{\n  \"a\": 1,\n}", actual: "[\n  {\n    \"a\": 1,\n  },\n]" }
+    assert !diff_body(d, PLAIN).contains("-   \"a\"")
+}
